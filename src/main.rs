@@ -5,10 +5,11 @@ use lab_plot::{
     integration::{EVENTS_PER_FRAME, Integration, Phase},
     plot_display::{measurement_time, show_panes},
     plots::PlotState,
-    steel_api::{register_lab_functions, register_plot_functions},
+    steel_api::{register_lab_functions, register_plot_functions, register_ui_functions},
 };
 use std::path::PathBuf;
 use std::time::Duration;
+mod control_panel_display;
 mod repl;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
@@ -28,7 +29,8 @@ impl LabPlot {
         let sender = connection.sender();
         let repl = repl::Repl::new(preload_scripts, move |engine| {
             register_plot_functions(engine, sender.clone());
-            register_lab_functions(engine, sender);
+            register_lab_functions(engine, sender.clone());
+            register_ui_functions(engine, sender);
         });
 
         Self {
@@ -49,9 +51,14 @@ impl eframe::App for LabPlot {
 
 impl LabPlot {
     fn update_ui(&mut self, ui: &mut egui::Ui) {
-        let processed = self.connection.update(&mut self.plots);
         if self.repl.poll() {
             self.repl_visible = true;
+        }
+        // A callback's admitted UI commands precede its completion, even if
+        // the worker finishes while this frame is starting.
+        let processed = self.connection.update(&mut self.plots);
+        if let Some(completion) = self.repl.take_callback_completion() {
+            self.connection.controls.complete(completion);
         }
         if self.repl.close_ui(ui) {
             self.connection.begin_close();
@@ -68,6 +75,7 @@ impl LabPlot {
                 self.connection.phase(),
                 &mut self.repl_visible,
                 &mut self.journal_visible,
+                &mut self.connection.controls.visible,
             );
             stream_warning(ui, &self.connection);
 
@@ -114,6 +122,14 @@ impl LabPlot {
             );
         }
 
+        if let Some((id, args)) = control_panel_display::show(
+            ui.ctx(),
+            &mut self.connection.controls,
+            self.repl.is_busy(),
+        ) {
+            self.repl.invoke(id, args);
+        }
+
         if processed == EVENTS_PER_FRAME {
             ui.ctx().request_repaint();
         } else {
@@ -122,7 +138,13 @@ impl LabPlot {
     }
 }
 
-fn main_menu(ui: &mut egui::Ui, phase: Phase, repl_visible: &mut bool, journal_visible: &mut bool) {
+fn main_menu(
+    ui: &mut egui::Ui,
+    phase: Phase,
+    repl_visible: &mut bool,
+    journal_visible: &mut bool,
+    controls_visible: &mut bool,
+) {
     ui.horizontal(|ui| {
         let center_x = ui.available_rect_before_wrap().center().x;
         if ui.button("REPL").clicked() {
@@ -152,6 +174,11 @@ fn main_menu(ui: &mut egui::Ui, phase: Phase, repl_visible: &mut bool, journal_v
             galley.size(),
         );
         ui.place(rect, egui::Label::new(galley));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Controls").clicked() {
+                *controls_visible = !*controls_visible;
+            }
+        });
     });
 }
 
@@ -435,7 +462,7 @@ mod tests {
         let mut visible = false;
         let mut journal = false;
         let labels = draw_labels(&ctx, [800., 600.], |ui| {
-            main_menu(ui, Phase::Stopped, &mut visible, &mut journal);
+            main_menu(ui, Phase::Stopped, &mut visible, &mut journal, &mut false);
         });
         let button = labels.iter().find(|t| t.galley.job.text == "REPL").unwrap();
         let pos = label_rect(button).center();
@@ -458,7 +485,7 @@ mod tests {
                     ..Default::default()
                 };
                 ctx.run_ui(input, |ui| {
-                    main_menu(ui, Phase::Stopped, &mut visible, &mut journal)
+                    main_menu(ui, Phase::Stopped, &mut visible, &mut journal, &mut false)
                 })
                 .drop_without_applying_deltas();
             }
@@ -539,12 +566,13 @@ mod tests {
                 ),
             ] {
                 let labels = draw_labels(&ctx, [width, 600.0], |ui| {
-                    egui::CentralPanel::default()
-                        .show(ui, |ui| main_menu(ui, phase, &mut false, &mut false));
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        main_menu(ui, phase, &mut false, &mut false, &mut false)
+                    });
                 });
                 let status = labels.iter().find(|t| t.galley.job.text == name).unwrap();
                 assert!((label_rect(status).center().x - width * 0.5).abs() < 1.0);
-                for button in ["REPL", "Journal"] {
+                for button in ["REPL", "Journal", "Controls"] {
                     let button = labels.iter().find(|t| t.galley.job.text == button).unwrap();
                     assert!(
                         (label_rect(status).center().y - label_rect(button).center().y).abs() < 1.0
@@ -1054,6 +1082,186 @@ mod tests {
         assert!(text.contains("Measurement continuity is not guaranteed"));
     }
 
+    fn control_button(ctx: &egui::Context, app: &mut LabPlot, label: &str) {
+        let size = [960.0, 820.0];
+        let labels = draw_labels(ctx, size, |ui| app.update_ui(ui));
+        let button = labels
+            .iter()
+            .find(|shape| shape.galley.job.text == label)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing button {label}; labels: {:?}",
+                    labels
+                        .iter()
+                        .map(|s| &s.galley.job.text)
+                        .collect::<Vec<_>>()
+                )
+            });
+        let pos = label_rect(button).center();
+        for pressed in [true, false] {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.update_ui(ui),
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn control_clicks_use_one_tcp_session_and_gui_keeps_draining_measurements() {
+        use crate::test_support::*;
+        use lab_plot::tcp_client::Request;
+        use serde_json::json;
+        use std::{sync::mpsc, time::Instant};
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("controls.scm");
+        std::fs::write(
+            &file,
+            r#"
+            (plot/add! "Curve" "V")
+            (plot/bind! "Curve" "signal")
+            (ui/panel-add! "p" "TCP controls")
+            (ui/readout-add! "p" "state" "Status" "Idle")
+            (ui/button-add! "p" "request" "Send test command"
+              (lambda ()
+                (ui/set-value! "p" "state" "Waiting for server")
+                (lab/set! "actuator" 25)))
+            (ui/show!)
+        "#,
+        )
+        .unwrap();
+        let mut app = LabPlot::new(vec![file]);
+        let ctx = egui::Context::default();
+        let pump = |app: &mut LabPlot, done: &dyn Fn(&LabPlot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while !done(app) {
+                draw_text(&ctx, [960.0, 820.0], |ui| app.update_ui(ui));
+                assert!(Instant::now() < deadline, "control frame timeout");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        pump(&mut app, &|app| {
+            app.connection.controls.visible && !app.repl.is_busy()
+        });
+
+        let (ack, wait) = mpsc::sync_channel(0);
+        let (addr, server) = mock(move |mut reader| {
+            hello(&mut reader);
+            assert_eq!(
+                read(&mut reader),
+                json!({"id":2,"op":"subscribe","keys":["signal"]})
+            );
+            send(&mut reader, json!({"id":2,"status":"ok","keys":["signal"]}));
+            for id in 3..=5 {
+                assert_eq!(
+                    read(&mut reader),
+                    json!({"id":id,"op":"set","key":"actuator","value":25})
+                );
+                match id {
+                    3 => {
+                        send(
+                            &mut reader,
+                            json!({"event":"measurement","status":"ok","key":"signal","value":10.0,"unit":"V","completed_at_unix_ms":1234}),
+                        );
+                        wait.recv_timeout(WAIT).unwrap();
+                        send(&mut reader, json!({"id":3,"status":"ok"}));
+                    }
+                    4 => send(
+                        &mut reader,
+                        json!({"id":4,"status":"error","error":"server rejected test command"}),
+                    ),
+                    _ => {
+                        // Lose the reply while retaining the read side to detect retries.
+                        reader
+                            .get_mut()
+                            .shutdown(std::net::Shutdown::Write)
+                            .unwrap();
+                        until_closed(&mut reader);
+                    }
+                }
+            }
+        });
+        let sender = app.connection.sender();
+        sender.connect(addr).unwrap();
+        pump(&mut app, &|app| app.connection.phase() == Phase::Ready);
+        sender
+            .request(Request::Subscribe {
+                keys: vec!["signal".into()],
+            })
+            .unwrap();
+        pump(&mut app, &|app| {
+            app.connection.subscriptions.contains("signal")
+        });
+
+        let button = "Send test command";
+        control_button(&ctx, &mut app, button);
+        assert!(app.repl.is_busy());
+        pump(&mut app, &|app| {
+            !app.plots.series["Curve"].points.is_empty()
+        });
+        assert!(app.repl.is_busy());
+        let text = draw_text(&ctx, [960.0, 820.0], |ui| app.update_ui(ui));
+        assert!(text.contains("Steel busy") && text.contains("Waiting for server"));
+        control_button(&ctx, &mut app, button); // busy click is discarded
+        ack.send(()).unwrap();
+        pump(&mut app, &|app| !app.repl.is_busy());
+        assert_eq!(
+            app.connection.controls.panels[0].controls[1].feedback,
+            Some(Ok("#true".into()))
+        );
+        draw_text(&ctx, [960.0, 820.0], |ui| app.update_ui(ui));
+        assert_eq!(
+            app.connection
+                .journal
+                .iter()
+                .filter(|entry| entry.request_id() == Some(3))
+                .count(),
+            1
+        );
+        assert!(
+            !app.connection
+                .journal
+                .iter()
+                .any(|entry| entry.request_id() == Some(4))
+        );
+
+        control_button(&ctx, &mut app, button);
+        pump(&mut app, &|app| !app.repl.is_busy());
+        let text = draw_text(&ctx, [960.0, 820.0], |ui| app.update_ui(ui));
+        assert!(text.contains("server rejected test command") && text.contains("Steel ready"));
+
+        control_button(&ctx, &mut app, button);
+        pump(&mut app, &|app| {
+            !app.repl.is_busy() && app.connection.phase() == Phase::Stopped
+        });
+        let text = draw_text(&ctx, [960.0, 820.0], |ui| app.update_ui(ui));
+        assert!(text.contains("OutcomeUnknown"), "{text}");
+        assert_eq!(app.connection.connection, 1);
+        assert_eq!(
+            app.connection
+                .journal
+                .iter()
+                .filter(|entry| matches!(entry.request_id(), Some(3..=5)))
+                .count(),
+            3
+        );
+        assert!(!app.repl_visible);
+        server.join().unwrap();
+    }
+
     #[test]
     fn main_window_only_shows_controls_status_and_critical_stream_warnings() {
         use lab_plot::integration::{JournalEntry, JournalResult};
@@ -1086,7 +1294,7 @@ mod tests {
         ] {
             app.connection.stream_error = error.map(str::to_owned);
             let text = draw_text(&ctx, [900.0, 600.0], |ui| app.update_ui(ui));
-            for expected in ["REPL", "Journal", "STOPPED"] {
+            for expected in ["REPL", "Journal", "Controls", "STOPPED"] {
                 assert!(text.contains(expected), "missing {expected}: {text}");
             }
             for hidden in [

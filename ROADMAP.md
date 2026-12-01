@@ -5,14 +5,15 @@
 - The desktop client uses one TCP or WebSocket session for protocol v1 commands and live subscriptions. Steel can discover signals and actions, read and write typed values, invoke device actions, bind curves, and manage server-side components and output authority through the server API.
 - Ordered startup scripts and interactive commands share one Engine. The bundled Arduino script waits for readiness, configures the model, and starts plots. The GUI keeps processing frames while the Steel worker is occupied. [Example script](scripts/arduino-start.scm)
 - Steel can create, rename, and remove plot panes, move curves with their history, and set or reset curve colors. The Arduino pane demo builds on the existing thermal curves. [Plot API and demo](docs/plots.md)
+- Steel scripts can create programmable Controls panels and attach procedure callbacks in the single Engine. [Control panel API and demo](docs/control-panels.md)
 - The client suite uses loopback transports and headless egui frames. The opt-in server contract covers the Arduino driver with memory-backed I/O, the EMA/PID plot path, and output authority over TCP and WS. [Contract tests](tests/server_contract/src/processing.rs)
 - Against lab-server `master`, `server_status` has no client request variant or Steel function. `ping` is available in Rust only. External experiment Save is reachable via `(lab/component! "{\"action\":\"save\"}")` without a dedicated helper, GUI action, or Save-specific contract test. SQLite recording and audit are server features. WSS needs an external TLS endpoint in front of the server's loopback WS listener. [Protocol](https://github.com/alexandervolkov1/lab-server/blob/master/docs/protocol.md) · [Diagnostics](https://github.com/alexandervolkov1/lab-server/blob/master/docs/server-status.md) · [Processing API](https://github.com/alexandervolkov1/lab-server/blob/master/docs/processing-api.md)
 
 ## Priorities
 
 1. **Dynamic plot panes and curve colors (implemented).** Provide pane layout and appearance controls in Steel while keeping one Rust curve store.
-2. **Programmable control panels in a separate window.** Define controls, layout, and window behavior.
-3. **Calls to user-defined Steel functions from controls.** Define submission, result delivery, and feedback when the Engine is busy.
+2. **Programmable control panels in a separate window (implemented).** Provide buttons, numbers, toggles, and text readouts.
+3. **Calls to user-defined Steel functions from controls (implemented).** Dispatch serially and report outcomes to Controls and the REPL history.
 4. **Consistent network failure semantics.** Review the socket worker's `ResponseUnavailable` classification for attempted component mutations alongside the bridge's `OutcomeUnknown` fallback. Keep the no-retry invariant.
 5. **Waiting for experiment conditions.** Specify how Steel waits for measurement or server conditions while the GUI stays responsive. Use hardware-free cases for timeout, stream loss, and uncertain mutations.
 6. **Managed scenario execution.** Support user-authored, repeatable sequences of ordered commands over the shared session. Keep measurement delivery in Rust and instrument and controller semantics in lab-server. Add contract coverage for the agreed behavior.

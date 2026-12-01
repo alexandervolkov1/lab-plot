@@ -66,6 +66,9 @@ use steel::{
     steel_vm::{engine::Engine, register_fn::RegisterFn},
 };
 
+mod ui;
+pub use ui::register_ui_functions;
+
 fn name(value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err("Series name cannot be empty".into());

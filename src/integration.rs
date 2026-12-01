@@ -1,5 +1,6 @@
 //! GUI-owned client and bounded control bridge. Measurements never enter Steel.
 use crate::{
+    control_panels::{ControlPanels, PanelCommand},
     plots::{PlotCommand, PlotPane, PlotState},
     tcp_client::*,
 };
@@ -32,6 +33,7 @@ impl Phase {
     }
 }
 enum Control {
+    Panel(PanelCommand),
     Plot(PlotCommand),
     Connect(Endpoint),
     Disconnect,
@@ -69,6 +71,13 @@ pub struct ControlSender {
     shared: Arc<Mutex<Bridge>>,
 }
 impl ControlSender {
+    pub(crate) fn control_panel(&self, command: PanelCommand) -> Result<(), String> {
+        let mut bridge = lock(&self.shared);
+        Self::capacity(&bridge)?;
+        bridge.commands.push_back(Control::Panel(command));
+        Ok(())
+    }
+
     fn capacity(bridge: &Bridge) -> Result<(), String> {
         if bridge.closing {
             return Err("Application is closing".into());
@@ -221,6 +230,7 @@ pub struct BooleanState {
 }
 
 pub struct Integration {
+    pub controls: ControlPanels,
     shared: Arc<Mutex<Bridge>>,
     client: Option<Client>,
     options: ClientOptions,
@@ -244,6 +254,7 @@ impl Default for Integration {
 impl Integration {
     pub fn new(options: ClientOptions) -> Self {
         Self {
+            controls: ControlPanels::default(),
             shared: Arc::new(Mutex::new(Bridge {
                 commands: VecDeque::new(),
                 panes: PlotPane::initial(),
@@ -317,6 +328,9 @@ impl Integration {
         let mut bridge = lock(&shared);
         while let Some(command) = bridge.commands.pop_front() {
             match command {
+                Control::Panel(command) => {
+                    self.controls.apply(command);
+                }
                 Control::Plot(command) => {
                     let known_boolean = match &command {
                         PlotCommand::Bind { name, key }

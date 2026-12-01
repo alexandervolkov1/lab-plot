@@ -1,9 +1,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 
 use eframe::egui;
+use lab_plot::{
+    control_panels::{CallbackArgs, CallbackCompletion, CallbackId},
+    steel_callbacks::SteelCallbacks,
+};
 use steel::SteelVal;
 use steel::steel_vm::engine::Engine;
 
@@ -17,6 +21,18 @@ use files::{SaveError, ScriptFile};
 const MAX_COMMAND_HISTORY: usize = 200;
 const MAX_HIDDEN_HISTORY: usize = 200;
 const MAX_HISTORY_ENTRY_BYTES: usize = 16 * 1024;
+
+fn bounded_text(text: &str) -> String {
+    let mut end = text.len().min(MAX_HISTORY_ENTRY_BYTES);
+    if end == text.len() {
+        return text.to_owned();
+    }
+    end -= '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
 
 #[derive(Default)]
 struct CommandHistory {
@@ -76,21 +92,28 @@ impl CommandHistory {
     }
 }
 
-struct EvalRequest {
-    source: String,
-    path: Option<PathBuf>,
+enum EvalRequest {
+    Source {
+        source: String,
+        path: Option<PathBuf>,
+    },
+    Invoke {
+        callback_id: CallbackId,
+        args: CallbackArgs,
+    },
 }
 
 struct EvalResponse {
     output: String,
     finished: bool,
     preload_failed: bool,
+    callback: Option<CallbackCompletion>,
 }
 
-fn evaluate(engine: &mut Engine, request: EvalRequest) -> Result<String, String> {
-    let result = match request.path {
-        Some(path) => engine.compile_and_run_raw_program_with_path(request.source, path),
-        None => engine.compile_and_run_raw_program(request.source),
+fn evaluate(engine: &mut Engine, source: String, path: Option<PathBuf>) -> Result<String, String> {
+    let result = match path {
+        Some(path) => engine.compile_and_run_raw_program_with_path(source, path),
+        None => engine.compile_and_run_raw_program(source),
     };
     result
         .map(|values| {
@@ -127,8 +150,10 @@ pub struct Repl {
     close_allowed: bool,
     reset_script_cursor: bool,
     busy: bool,
-    request_tx: Sender<EvalRequest>,
+    request_tx: SyncSender<EvalRequest>,
     response_rx: Receiver<EvalResponse>,
+    active_callback: Option<CallbackId>,
+    callback_completion: Option<CallbackCompletion>,
     command_history: CommandHistory,
 }
 
@@ -138,11 +163,12 @@ impl Repl {
         configure: impl FnOnce(&mut Engine) + Send + 'static,
     ) -> Self {
         let busy = !preload_scripts.is_empty();
-        let (request_tx, request_rx) = mpsc::channel::<EvalRequest>();
+        let (request_tx, request_rx) = mpsc::sync_channel::<EvalRequest>(1);
         let (response_tx, response_rx) = mpsc::channel::<EvalResponse>();
 
         thread::spawn(move || {
             let mut engine = Engine::new();
+            let callbacks = SteelCallbacks::new(&mut engine);
             configure(&mut engine);
             for (index, path) in preload_scripts.iter().enumerate() {
                 let result = (|| {
@@ -150,13 +176,7 @@ impl Repl {
                     let path = path.canonicalize().map_err(|e| format!("Error: {e}"))?;
                     let source =
                         std::fs::read_to_string(&path).map_err(|e| format!("Error: {e}"))?;
-                    evaluate(
-                        &mut engine,
-                        EvalRequest {
-                            source,
-                            path: Some(path),
-                        },
-                    )
+                    evaluate(&mut engine, source, Some(path))
                 })();
                 let failed = result.is_err();
                 let output = format!(
@@ -169,6 +189,7 @@ impl Repl {
                         output,
                         finished: failed || index + 1 == preload_scripts.len(),
                         preload_failed: failed,
+                        callback: None,
                     })
                     .is_err()
                 {
@@ -179,12 +200,40 @@ impl Repl {
                 }
             }
             while let Ok(request) = request_rx.recv() {
-                let output = evaluate(&mut engine, request).unwrap_or_else(|e| e);
+                let (output, callback) = match request {
+                    EvalRequest::Source { source, path } => (
+                        evaluate(&mut engine, source, path).unwrap_or_else(|e| e),
+                        None,
+                    ),
+                    EvalRequest::Invoke { callback_id, args } => {
+                        let (feedback, value) =
+                            match callbacks.invoke(&mut engine, callback_id, args) {
+                                Ok((SteelVal::Void, value)) => (Ok("ok".into()), value),
+                                Ok((result, value)) => {
+                                    (Ok(bounded_text(&results::format(&result))), value)
+                                }
+                                Err(error) => {
+                                    let error = error.strip_prefix("Error: ").unwrap_or(&error);
+                                    (Err(bounded_text(&format!("Error: {error}"))), None)
+                                }
+                            };
+                        let output = feedback.as_ref().unwrap_or_else(|e| e).clone();
+                        (
+                            output,
+                            Some(CallbackCompletion {
+                                id: callback_id,
+                                feedback,
+                                value,
+                            }),
+                        )
+                    }
+                };
                 if response_tx
                     .send(EvalResponse {
                         output,
                         finished: true,
                         preload_failed: false,
+                        callback,
                     })
                     .is_err()
                 {
@@ -210,6 +259,8 @@ impl Repl {
             busy,
             request_tx,
             response_rx,
+            active_callback: None,
+            callback_completion: None,
             command_history: CommandHistory::default(),
         }
     }
@@ -225,6 +276,10 @@ impl Repl {
                     self.last_output = result.output;
                     self.scroll_history_to_end = true;
                     self.busy = !result.finished;
+                    if let Some(callback) = result.callback {
+                        self.active_callback = None;
+                        self.callback_completion = Some(callback);
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -233,6 +288,13 @@ impl Repl {
                         self.record_history("Steel Engine unavailable");
                         self.scroll_history_to_end = true;
                         self.busy = false;
+                        if let Some(id) = self.active_callback.take() {
+                            self.callback_completion = Some(CallbackCompletion {
+                                id,
+                                feedback: Err(self.last_output.clone()),
+                                value: None,
+                            });
+                        }
                     }
                     break;
                 }
@@ -245,25 +307,58 @@ impl Repl {
         if self.history.len() == MAX_HIDDEN_HISTORY {
             self.history.pop_front();
         }
-        let mut end = entry.len().min(MAX_HISTORY_ENTRY_BYTES);
-        if end < entry.len() {
-            end -= "…".len();
-            while !entry.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.history.push_back(format!("{}…", &entry[..end]));
-        } else {
-            self.history.push_back(entry.to_owned());
+        self.history.push_back(bounded_text(entry));
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn take_callback_completion(&mut self) -> Option<CallbackCompletion> {
+        self.callback_completion.take()
+    }
+
+    pub fn invoke(&mut self, id: CallbackId, args: CallbackArgs) -> bool {
+        if self.busy {
+            return false;
         }
+        let accepted = self.submit_request(
+            EvalRequest::Invoke {
+                callback_id: id,
+                args,
+            },
+            &format!("Control callback {id}"),
+        );
+        if accepted {
+            self.active_callback = Some(id);
+        } else {
+            self.callback_completion = Some(CallbackCompletion {
+                id,
+                feedback: Err(self.last_output.clone()),
+                value: None,
+            });
+        }
+        accepted
     }
 
     fn submit(&mut self, source: String, path: Option<PathBuf>, entry: &str) -> bool {
-        if self.busy || source.trim().is_empty() {
+        if source.trim().is_empty() {
             return false;
         }
-        if self.request_tx.send(EvalRequest { source, path }).is_err() {
-            self.last_output = "Steel Engine unavailable".into();
-            self.record_history("Steel Engine unavailable");
+        self.submit_request(EvalRequest::Source { source, path }, entry)
+    }
+
+    fn submit_request(&mut self, request: EvalRequest, entry: &str) -> bool {
+        if self.busy {
+            return false;
+        }
+        if let Err(error) = self.request_tx.try_send(request) {
+            let message = match error {
+                mpsc::TrySendError::Full(_) => "Steel Engine busy",
+                mpsc::TrySendError::Disconnected(_) => "Steel Engine unavailable",
+            };
+            self.last_output = message.into();
+            self.record_history(message);
             self.scroll_history_to_end = true;
             return false;
         }
@@ -1390,15 +1485,7 @@ mod tests {
     #[test]
     fn evaluation_formats_only_successful_values_and_preserves_errors() {
         let mut engine = Engine::new();
-        let mut eval = |source: &str| {
-            evaluate(
-                &mut engine,
-                EvalRequest {
-                    source: source.into(),
-                    path: None,
-                },
-            )
-        };
+        let mut eval = |source: &str| evaluate(&mut engine, source.into(), None);
         assert_eq!(
             eval("42 3.14 #true \"ready\"").unwrap(),
             "42\n3.14\n#true\n\"ready\""
@@ -1412,14 +1499,7 @@ mod tests {
             engine.compile_and_run_raw_program(source).unwrap_err()
         );
         assert_eq!(
-            evaluate(
-                &mut engine,
-                EvalRequest {
-                    source: source.into(),
-                    path: None
-                }
-            )
-            .unwrap_err(),
+            evaluate(&mut engine, source.into(), None,).unwrap_err(),
             expected
         );
     }
@@ -1628,6 +1708,7 @@ mod tests {
                 output: long_result.clone(),
                 finished: true,
                 preload_failed: false,
+                callback: None,
             })
             .unwrap();
             repl.poll();
@@ -1917,6 +1998,128 @@ mod tests {
     }
 
     #[test]
+    fn controls_use_the_preload_script_and_repl_engine_and_share_busy_admission() {
+        use lab_plot::integration::Integration;
+
+        let mut connection = Integration::default();
+        let tx = connection.sender();
+        let directory = tempfile::tempdir().unwrap();
+        let preload = directory.path().join("controls.scm");
+        std::fs::write(
+            &preload,
+            r#"
+            (define (make-next)
+              (let ((n 0)) (lambda () (set! n (+ n 1)) (format-next n))))
+            (define offset (box 0))
+            (define (format-next n) (+ (unbox offset) n))
+            (ui/panel-add! "p" "Panel")
+            (ui/button-add! "p" "next" "Next" (make-next))
+            (ui/button-add! "p" "bad" "Bad" (lambda () (error! "expected failure")))
+            (ui/readout-add! "p" "r" "Status" "Initial")
+            (ui/show!)
+        "#,
+        )
+        .unwrap();
+        let mut repl = Repl::new(vec![preload], move |engine| {
+            crate::register_ui_functions(engine, tx)
+        });
+        assert!(repl.is_busy());
+        let mut plots = crate::PlotState::default();
+        finish(&mut repl);
+        assert!(repl.last_output.ends_with("#true"), "{}", repl.last_output);
+        connection.update(&mut plots);
+        let id = connection.controls.panels[0].controls[0].callback.unwrap();
+        let bad = connection.controls.panels[0].controls[1].callback.unwrap();
+        assert!(connection.controls.visible);
+        repl.script.text = r#"
+            (set-box! offset 40)
+            (ui/set-value! "p" "r" "Updated by editor")
+        "#
+        .into();
+        repl.run_script();
+        assert!(!repl.invoke(id, CallbackArgs::None));
+        finish(&mut repl);
+        connection.update(&mut plots);
+        assert!(repl.invoke(id, CallbackArgs::None));
+        for _ in 0..5 {
+            assert!(!repl.invoke(id, CallbackArgs::None));
+        }
+        repl.input = "(+ 1 4)".into();
+        repl.execute_input();
+        assert_eq!(repl.input, "(+ 1 4)");
+        finish(&mut repl);
+        assert_eq!(
+            repl.take_callback_completion().unwrap().feedback,
+            Ok("41".into())
+        );
+        assert!(repl.history.iter().any(|entry| entry == "41"));
+        for (command, visible) in [("(ui/hide!)", false), ("(ui/show!)", true)] {
+            repl.input = command.into();
+            repl.execute_input();
+            finish(&mut repl);
+            connection.update(&mut plots);
+            assert_eq!(connection.controls.visible, visible);
+            assert_eq!(connection.controls.panels[0].controls[0].callback, Some(id));
+        }
+        assert!(repl.invoke(id, CallbackArgs::None));
+        finish(&mut repl);
+        assert_eq!(
+            repl.take_callback_completion().unwrap().feedback,
+            Ok("42".into())
+        );
+        assert!(repl.invoke(bad, CallbackArgs::None));
+        finish(&mut repl);
+        assert!(!repl.is_busy());
+        connection
+            .controls
+            .complete(repl.take_callback_completion().unwrap());
+        assert!(
+            connection.controls.panels[0].controls[1]
+                .feedback
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .contains("expected failure")
+        );
+        repl.input = "(+ 20 22)".into();
+        repl.execute_input();
+        finish(&mut repl);
+        assert_eq!(repl.last_output, "42");
+    }
+
+    #[test]
+    fn thermal_demo_registers_controls_without_a_connection() {
+        use lab_plot::integration::Integration;
+        let mut connection = Integration::default();
+        let tx = connection.sender();
+        let mut repl = Repl::new(
+            vec![PathBuf::from("scripts/arduino-control-panels.scm")],
+            move |engine| {
+                crate::register_lab_functions(engine, tx.clone());
+                crate::register_ui_functions(engine, tx);
+            },
+        );
+        finish(&mut repl);
+        assert!(repl.last_output.ends_with("#true"), "{}", repl.last_output);
+        connection.update(&mut crate::PlotState::default());
+        assert!(connection.controls.visible);
+        let panel = &connection.controls.panels[0];
+        assert_eq!(panel.id, "heater");
+        assert_eq!(panel.controls.len(), 5);
+        assert!(
+            !panel
+                .controls
+                .iter()
+                .find(|c| c.id == "power")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(connection.phase(), lab_plot::integration::Phase::Stopped);
+        assert!(connection.journal.is_empty());
+    }
+
+    #[test]
     fn plot_panes_demo_runs_in_script_editor_and_repl_with_gui_admission() {
         use lab_plot::plots::PlotCommand;
         let mut connection = lab_plot::integration::Integration::default();
@@ -2078,7 +2281,7 @@ mod tests {
 
     #[test]
     fn failed_submission_preserves_repl_input_and_history() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
         let mut repl = Repl::new(Vec::new(), |_| {});
         repl.request_tx = tx;
