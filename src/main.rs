@@ -45,31 +45,44 @@ impl LabPlot {
 }
 
 impl eframe::App for LabPlot {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_logic(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.update_ui(ui);
+        self.show_ui(ui);
     }
 }
 
 impl LabPlot {
-    fn update_ui(&mut self, ui: &mut egui::Ui) {
+    fn update_logic(&mut self, ctx: &egui::Context) {
         if self.repl.poll() {
             self.repl_visible = true;
         }
         // A callback's admitted UI commands precede its completion, even if
-        // the worker finishes while this frame is starting.
+        // the worker finishes while this update is starting.
         let processed = self.connection.update(&mut self.plots);
         if let Some(completion) = self.repl.take_callback_completion() {
             self.connection.controls.complete(completion);
         }
-        if self.repl.close_ui(ui) {
+        // eframe can run just App::logic for a hidden root viewport.
+        if self.repl.handle_close_request(ctx) {
             self.connection.begin_close();
-            if !self.connection.is_closed() {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ui.ctx().request_repaint();
-            }
+            let command = if self.connection.is_closed() {
+                egui::ViewportCommand::Close
+            } else {
+                egui::ViewportCommand::CancelClose
+            };
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+        } else if processed == EVENTS_PER_FRAME {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        } else {
+            ctx.request_repaint_after_for(Duration::from_millis(50), egui::ViewportId::ROOT);
         }
+    }
 
+    fn show_ui(&mut self, ui: &mut egui::Ui) {
+        self.repl.show_close_dialog(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             main_menu(
                 ui,
@@ -130,12 +143,12 @@ impl LabPlot {
         ) {
             self.repl.invoke(id, args);
         }
+    }
 
-        if processed == EVENTS_PER_FRAME {
-            ui.ctx().request_repaint();
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
+    #[cfg(test)]
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        self.update_logic(ui.ctx());
+        self.show_ui(ui);
     }
 }
 
@@ -1013,7 +1026,174 @@ mod tests {
     }
 
     #[test]
-    fn gui_defers_window_close_until_client_has_finished() {
+    fn logic_only_keeps_intake_running_with_hidden_windows_and_busy_steel() {
+        use crate::test_support::*;
+        use eframe::App as _;
+        use lab_plot::integration::JournalResult;
+        use serde_json::json;
+        use std::{
+            sync::{Arc, mpsc},
+            time::Instant,
+        };
+
+        const KEYS: [&str; 10] = [
+            "furnace1/heater_temperature",
+            "furnace1/sample_temperature",
+            "furnace1/room_temperature",
+            "furnace1/power",
+            "processing/smooth/value",
+            "processing/loop/setpoint",
+            "processing/loop/output",
+            "processing/loop/p",
+            "processing/loop/i",
+            "processing/loop/d",
+        ];
+        const BATCHES: u64 = 6;
+        const SAMPLES: u64 = 20;
+
+        let (consumed, next_batch) = mpsc::sync_channel(1);
+        let (address, server) = mock(move |mut reader| {
+            reader
+                .get_mut()
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            hello(&mut reader);
+            assert_eq!(
+                read(&mut reader),
+                json!({"id":2,"op":"subscribe","keys":KEYS})
+            );
+            send(&mut reader, json!({"id":2,"status":"ok","keys":KEYS}));
+            assert_eq!(
+                read(&mut reader),
+                json!({"id":3,"op":"get","key":"furnace1/power"})
+            );
+            for batch in 0..BATCHES {
+                for sample in batch * SAMPLES + 1..=(batch + 1) * SAMPLES {
+                    for key in KEYS {
+                        send(
+                            &mut reader,
+                            json!({"event":"measurement","status":"ok","key":key,
+                                   "value":sample,"unit":"degC","completed_at_unix_ms":sample}),
+                        );
+                    }
+                }
+                next_batch.recv_timeout(WAIT).unwrap();
+            }
+            send(
+                &mut reader,
+                json!({"id":3,"status":"ok","key":"furnace1/power","value":37,
+                       "unit":"%","completed_at_unix_ms":0}),
+            );
+            until_closed(&mut reader);
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let preload = dir.path().join("intake.scm");
+        let keys = KEYS.map(|key| format!("\"{key}\"")).join(" ");
+        std::fs::write(
+            &preload,
+            format!(
+                r#"(require-builtin steel/time)
+                (plot/add! "Heater" "degC")
+                (plot/bind! "Heater" "{heater}")
+                (let await-ready ((attempts 150))
+                  (unless (equal? (lab/status) "Ready")
+                    (when (= attempts 0) (error "not ready"))
+                    (time/sleep-ms 10)
+                    (await-ready (- attempts 1))))
+                (lab/subscribe! '({keys}))
+                (unless (= (lab/get "furnace1/power") 37) (error "wrong reply"))"#,
+                heater = KEYS[0],
+            ),
+        )
+        .unwrap();
+        let mut app = LabPlot::new(vec![preload]);
+        app.connection.sender().connect(address).unwrap();
+        let ctx = egui::Context::default();
+        let (repaint, wakeups) = mpsc::sync_channel(1);
+        ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT && info.delay == Duration::from_millis(50)
+            {
+                let _ = repaint.try_send(());
+            }
+        });
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        let mut tick = |app: &mut LabPlot| ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
+        let first = ctx.cumulative_pass_nr();
+        tick(&mut app);
+        // egui can already have an immediate repaint pending on the first tick.
+        tick(&mut app);
+        assert!(wakeups.try_recv().is_ok());
+
+        let mut pump = |app: &mut LabPlot, done: &dyn Fn(&LabPlot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(app) {
+                tick(app);
+                assert!(Instant::now() < deadline, "logic-only progress timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        for batch in 1..=BATCHES {
+            let expected = batch * SAMPLES;
+            pump(&mut app, &|app| {
+                app.connection
+                    .measurements()
+                    .iter()
+                    .filter(|(_, entry)| entry.measurement.completed_at_unix_ms == expected)
+                    .count()
+                    == KEYS.len()
+            });
+            assert!(app.repl.is_busy());
+            assert_eq!(app.connection.phase(), Phase::Ready);
+            let history = &app.plots.series["Heater"].points;
+            assert_eq!(history.len(), expected as usize);
+            let latest = app.connection.measurements().get(KEYS[0]).unwrap();
+            assert!(Arc::ptr_eq(
+                &latest.measurement,
+                history.back().unwrap().measurement.as_ref().unwrap()
+            ));
+            consumed.send(()).unwrap();
+        }
+        pump(&mut app, &|app| !app.repl.is_busy());
+        assert!(!app.repl_visible && !app.journal_visible && !app.connection.controls.visible);
+        assert!(app.connection.stream_error.is_none());
+        assert_eq!(
+            app.connection.measurements().get(KEYS[9]).unwrap().sequence,
+            BATCHES * SAMPLES * KEYS.len() as u64
+        );
+        let replies: Vec<_> = app
+            .connection
+            .journal
+            .iter()
+            .filter(|entry| entry.request_id() == Some(3))
+            .collect();
+        assert!(
+            matches!(replies.as_slice(), [entry] if matches!(entry.result, JournalResult::Response(_)))
+        );
+        assert_eq!(ctx.cumulative_pass_nr(), first, "there was no UI pass");
+
+        app.connection.begin_close();
+        pump(&mut app, &|app| app.connection.is_closed());
+        assert_eq!(app.connection.measurements().iter().len(), 0);
+        assert_eq!(
+            app.plots.series["Heater"].points.len(),
+            (BATCHES * SAMPLES) as usize
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn logic_only_defers_window_close_until_client_has_finished() {
+        use eframe::App as _;
+        use egui::{ViewportCommand, ViewportId};
+
         let (seen_tx, seen_rx) = std::sync::mpsc::sync_channel(1);
         let (address, server) = test_support::mock(move |mut socket| {
             test_support::hello(&mut socket);
@@ -1023,44 +1203,39 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = LabPlot::new(Vec::new());
         app.connection.sender().connect(address).unwrap();
-        ctx.run_ui(egui::RawInput::default(), |ui| app.update_ui(ui))
-            .drop_without_applying_deltas();
-        seen_rx.recv_timeout(test_support::WAIT).unwrap();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut tick = |input| ctx.run_logic(input, |ctx| app.logic(ctx, &mut frame));
         let mut input = egui::RawInput::default();
         input
             .viewports
-            .get_mut(&egui::ViewportId::ROOT)
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        tick(&input);
+        seen_rx.recv_timeout(test_support::WAIT).unwrap();
+        let mut close_input = input.clone();
+        close_input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
             .unwrap()
             .events
             .push(egui::ViewportEvent::Close);
-        let output = ctx.run_ui(input, |ui| app.update_ui(ui));
+        let output = tick(&close_input);
         assert!(
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .contains(&egui::ViewportCommand::CancelClose)
+            output.viewport_commands[&ViewportId::ROOT].contains(&ViewportCommand::CancelClose)
         );
-        output.drop_without_applying_deltas();
         let deadline = std::time::Instant::now() + test_support::WAIT;
         loop {
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| app.update_ui(ui));
-            if app.connection.is_closed() {
-                assert!(
-                    output.viewport_output[&egui::ViewportId::ROOT]
-                        .commands
-                        .contains(&egui::ViewportCommand::Close)
-                );
-                assert!(
-                    !output.viewport_output[&egui::ViewportId::ROOT]
-                        .commands
-                        .contains(&egui::ViewportCommand::CancelClose)
-                );
-                output.drop_without_applying_deltas();
+            let output = tick(&input);
+            let commands = &output.viewport_commands[&ViewportId::ROOT];
+            if commands.contains(&ViewportCommand::Close) {
+                assert!(!commands.contains(&ViewportCommand::CancelClose));
                 break;
             }
-            output.drop_without_applying_deltas();
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(app.connection.is_closed());
         server.join().unwrap();
     }
 

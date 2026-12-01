@@ -542,13 +542,26 @@ impl Repl {
         false
     }
 
-    pub fn close_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let requested = ui.input(|i| i.viewport().close_requested());
-        let accepted = requested && self.request_close();
-        if requested && !accepted {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    pub fn handle_close_request(&mut self, ctx: &egui::Context) -> bool {
+        let root = egui::ViewportId::ROOT;
+        let (requested, minimized) = ctx.input_for(root, |i| {
+            let viewport = i.viewport();
+            (viewport.close_requested(), viewport.minimized == Some(true))
+        });
+        if requested {
+            if self.request_close() {
+                self.close_allowed = true;
+            } else {
+                ctx.send_viewport_cmd_to(root, egui::ViewportCommand::CancelClose);
+                if minimized {
+                    ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(false));
+                }
+            }
         }
+        self.close_allowed
+    }
+
+    pub fn show_close_dialog(&mut self, ui: &mut egui::Ui) {
         if self.pending_action == Some(FileAction::Close) {
             egui::Modal::new(egui::Id::unique("unsaved_script_on_exit")).show(ui.ctx(), |ui| {
                 ui.heading("Несохранённый скрипт");
@@ -574,13 +587,6 @@ impl Repl {
                 }
             });
         }
-        if self.close_allowed {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if accepted {
-            self.close_allowed = true;
-        }
-        self.close_allowed
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
@@ -1592,32 +1598,27 @@ mod tests {
     }
 
     #[test]
-    fn dirty_close_is_cancelled_at_viewport_level_and_cancel_keeps_buffer() {
+    fn dirty_close_restores_minimized_window_and_cancel_keeps_buffer() {
         let mut repl = Repl::new(Vec::new(), |_| {});
         assert!(repl.request_close());
         repl.script.text = "unsaved script".into();
         let ctx = egui::Context::default();
         let mut raw = egui::RawInput::default();
-        raw.viewports
-            .get_mut(&egui::ViewportId::ROOT)
-            .unwrap()
-            .events
-            .push(egui::ViewportEvent::Close);
-        let output = ctx.run_ui(raw, |ui| {
-            repl.close_ui(ui);
+        let viewport = raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.minimized = Some(true);
+        viewport.events.push(egui::ViewportEvent::Close);
+        let output = ctx.run_logic(&raw, |ctx| {
+            assert!(!repl.handle_close_request(ctx));
         });
-        assert!(
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .contains(&egui::ViewportCommand::CancelClose)
-        );
+        let commands = &output.viewport_commands[&egui::ViewportId::ROOT];
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
         assert!(!repl.close_allowed);
         assert!(repl.pending_action == Some(FileAction::Close));
         repl.cancel_pending_action();
         assert!(repl.pending_action.is_none());
         assert!(!repl.close_allowed);
         assert_eq!(repl.script.text, "unsaved script");
-        output.drop_without_applying_deltas();
     }
 
     #[test]
