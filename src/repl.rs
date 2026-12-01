@@ -1917,6 +1917,112 @@ mod tests {
     }
 
     #[test]
+    fn plot_panes_demo_runs_in_script_editor_and_repl_with_gui_admission() {
+        use lab_plot::plots::PlotCommand;
+        let mut connection = lab_plot::integration::Integration::default();
+        let tx = connection.sender();
+        let mut repl = Repl::new(Vec::new(), move |engine| {
+            crate::register_plot_functions(engine, tx)
+        });
+        let mut plots = crate::PlotState::default();
+        for name in ["Heater", "Sample", "Power", "Room"] {
+            plots
+                .apply(PlotCommand::Point {
+                    name: name.into(),
+                    time: 0.0,
+                    value: 20.0,
+                })
+                .unwrap();
+        }
+        let eval = |source: &str, repl: &mut Repl| {
+            repl.input = source.into();
+            repl.execute_input();
+            finish(repl);
+            repl.last_output.clone()
+        };
+        let initial = r#"(equal? (plot/panes) '((("id" "main") ("title" "Measurements"))))"#;
+        assert_eq!(eval(initial, &mut repl), "#true");
+        repl.script.text = include_str!("../scripts/arduino-plot-panes.scm").into();
+        repl.run_script();
+        finish(&mut repl);
+        assert!(
+            !repl.last_output.starts_with("Error:"),
+            "{}",
+            repl.last_output
+        );
+        assert_eq!(eval(initial, &mut repl), "#true");
+        connection.update(&mut plots);
+        assert_eq!(
+            eval(
+                r#"(equal? (plot/panes) '((("id" "main") ("title" "Temperature")) (("id" "power") ("title" "Heater power")) (("id" "room") ("title" "Room temperature"))))"#,
+                &mut repl
+            ),
+            "#true"
+        );
+        assert_eq!(plots.series["Heater"].color(), Some([229, 115, 115]));
+        assert_eq!(plots.series["Room"].pane(), "room");
+        assert_eq!(plots.series["Power"].pane(), "power");
+
+        for (command, diagnostic) in [
+            (r##"(plot/set-color! "Heater" "#FF77")"##, "#RRGGBB"),
+            (r#"(plot/pane-add! "" "Title")"#, "Pane ID cannot be empty"),
+            (
+                r#"(plot/pane-rename! "room" " ")"#,
+                "Pane title cannot be empty",
+            ),
+            (
+                r#"(plot/pane-remove! "main")"#,
+                "Cannot remove the main plot pane",
+            ),
+        ] {
+            let result = eval(command, &mut repl);
+            assert!(
+                result.starts_with("Error:") && result.contains(diagnostic),
+                "{result}"
+            );
+        }
+        connection.update(&mut plots);
+        assert_eq!(plots.series["Heater"].color(), Some([229, 115, 115]));
+        assert_eq!(plots.panes().len(), 3);
+
+        for (command, diagnostic) in [
+            (
+                r#"(plot/set-pane! "Heater" "missing")"#,
+                "Unknown plot pane: missing",
+            ),
+            (
+                r##"(plot/set-color! "Absent" "#FF7700")"##,
+                "Unknown curve: Absent",
+            ),
+            (
+                r#"(plot/pane-remove! "missing")"#,
+                "Unknown plot pane: missing",
+            ),
+        ] {
+            assert_eq!(eval(command, &mut repl), "#true");
+            connection.update(&mut plots);
+            assert!(
+                connection
+                    .journal
+                    .back()
+                    .unwrap()
+                    .text()
+                    .contains(diagnostic)
+            );
+        }
+        assert_eq!(eval("(compare-room!)", &mut repl), "#true");
+        connection.update(&mut plots);
+        assert_eq!(plots.series["Room"].pane(), "main");
+        assert_eq!(plots.series["Room"].points[0].xy, [0.0, 20.0]);
+        assert_eq!(plots.series["Heater"].color(), None);
+        assert_eq!(eval("(restore-room!)", &mut repl), "#true");
+        assert_eq!(eval(r#"(plot/pane-remove! "room")"#, &mut repl), "#true");
+        connection.update(&mut plots);
+        assert_eq!(plots.series["Room"].pane(), "main");
+        assert_eq!(eval("(length (plot/panes))", &mut repl), "2");
+    }
+
+    #[test]
     fn file_execution_resolves_relative_modules_without_changing_cwd() {
         let cwd = std::env::current_dir().unwrap();
         let dir = tempfile::tempdir().unwrap();

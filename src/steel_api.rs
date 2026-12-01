@@ -49,12 +49,14 @@
 //! `(plot/point! "manual" 1.0 20.0)` and `(plot/clear! "manual")` retain their
 //! manual plotting semantics. Plot controls return admission, with application
 //! errors shown in the GUI. The 256-command control queue rejects overflow.
+//! `plot/panes` reads the last GUI-applied descriptions in creation order, as
+//! a list of association lists with `"id"` and `"title"` keys.
 //!
 //! Replace a connection using `(lab/disconnect!)`, wait for `"Stopped"`, then
 //! call `lab/connect!` again. Bindings/history survive; subscriptions do not.
 use crate::{
     integration::ControlSender,
-    plots::PlotCommand,
+    plots::{MAIN_PANE, PlotCommand, pane_id, pane_title, parse_color},
     tcp_client::{
         Endpoint, Number, Parameter, Reading, Request, ResponseData, ScalarType, ScalarValue,
     },
@@ -253,13 +255,89 @@ pub fn register_plot_functions(engine: &mut Engine, sender: ControlSender) {
             tx.plot(PlotCommand::Unbind { name: curve })
         },
     );
+    let tx = sender.clone();
     engine.register_fn(
         "plot/remove!",
         move |curve: String| -> Result<bool, String> {
             name(&curve)?;
-            sender.plot(PlotCommand::Remove { name: curve })
+            tx.plot(PlotCommand::Remove { name: curve })
         },
     );
+    let tx = sender.clone();
+    engine.register_fn(
+        "plot/pane-add!",
+        move |id: String, title: String| -> Result<bool, String> {
+            pane_id(&id)?;
+            pane_title(&title)?;
+            text_limit(&id)?;
+            text_limit(&title)?;
+            tx.plot(PlotCommand::PaneAdd { id, title })
+        },
+    );
+    let tx = sender.clone();
+    engine.register_fn(
+        "plot/pane-rename!",
+        move |id: String, title: String| -> Result<bool, String> {
+            pane_id(&id)?;
+            pane_title(&title)?;
+            text_limit(&id)?;
+            text_limit(&title)?;
+            tx.plot(PlotCommand::PaneRename { id, title })
+        },
+    );
+    let tx = sender.clone();
+    engine.register_fn(
+        "plot/pane-remove!",
+        move |id: String| -> Result<bool, String> {
+            pane_id(&id)?;
+            text_limit(&id)?;
+            if id == MAIN_PANE {
+                return Err("Cannot remove the main plot pane".into());
+            }
+            tx.plot(PlotCommand::PaneRemove { id })
+        },
+    );
+    let tx = sender.clone();
+    engine.register_fn(
+        "plot/set-pane!",
+        move |curve: String, id: String| -> Result<bool, String> {
+            name(&curve)?;
+            pane_id(&id)?;
+            text_limit(&id)?;
+            tx.plot(PlotCommand::SetPane { name: curve, id })
+        },
+    );
+    let tx = sender.clone();
+    engine.register_fn(
+        "plot/set-color!",
+        move |curve: String, color: String| -> Result<bool, String> {
+            name(&curve)?;
+            let color = parse_color(&color)?;
+            tx.plot(PlotCommand::SetColor {
+                name: curve,
+                color: Some(color),
+            })
+        },
+    );
+    let tx = sender.clone();
+    engine.register_fn(
+        "plot/reset-color!",
+        move |curve: String| -> Result<bool, String> {
+            name(&curve)?;
+            tx.plot(PlotCommand::SetColor {
+                name: curve,
+                color: None,
+            })
+        },
+    );
+    engine.register_fn("plot/panes", move || -> SteelVal {
+        list(sender.panes().iter().map(|pane| {
+            record([
+                ("id", string(pane.id.as_str())),
+                ("title", string(pane.title.as_str())),
+            ])
+        }))
+    });
 }
 
 pub fn register_lab_functions(engine: &mut Engine, sender: ControlSender) {

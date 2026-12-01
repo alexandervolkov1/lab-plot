@@ -1,6 +1,6 @@
 //! GUI-owned client and bounded control bridge. Measurements never enter Steel.
 use crate::{
-    plots::{PlotCommand, PlotState},
+    plots::{PlotCommand, PlotPane, PlotState},
     tcp_client::*,
 };
 use std::{
@@ -38,6 +38,7 @@ enum Control {
 }
 struct Bridge {
     commands: VecDeque<Control>,
+    panes: Arc<Vec<PlotPane>>,
     phase: Phase,
     sender: Option<ClientSender>,
     closing: bool,
@@ -82,6 +83,10 @@ impl ControlSender {
         Self::capacity(&bridge)?;
         bridge.commands.push_back(Control::Plot(command));
         Ok(true)
+    }
+    /// Last GUI-applied pane descriptions, independent of pending controls.
+    pub(crate) fn panes(&self) -> Arc<Vec<PlotPane>> {
+        lock(&self.shared).panes.clone()
     }
     pub fn connect(&self, address: SocketAddr) -> Result<bool, String> {
         self.connect_endpoint(address.into())
@@ -241,6 +246,7 @@ impl Integration {
         Self {
             shared: Arc::new(Mutex::new(Bridge {
                 commands: VecDeque::new(),
+                panes: PlotPane::initial(),
                 phase: Phase::Stopped,
                 sender: None,
                 closing: false,
@@ -359,6 +365,7 @@ impl Integration {
                 }
             }
         }
+        bridge.panes = plots.pane_snapshot();
         // Inspect out-of-band state BEFORE queued events: a damaged stream must
         // not continue extending curves while the GUI drains an old backlog.
         let state = self.client.as_ref().map(Client::state);

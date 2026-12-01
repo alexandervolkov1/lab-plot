@@ -555,6 +555,17 @@ fn steel_controls_one_socket_async_requests_types_bindings_and_subscriptions() {
     });
     assert_eq!(plots.series["Copy"].points.len(), 1);
     assert_eq!(plots.series["A"].points[0].xy, [1.234, 12.5]);
+    let first_observation = plots.series["A"].points[0].measurement.clone().unwrap();
+    steel.eval(r##"(plot/pane-add! "thermal" "Temperature") (plot/set-pane! "A" "thermal") (plot/set-color! "A" "#E57373")"##).unwrap();
+    connection.update(&mut plots);
+    assert_eq!(plots.series["A"].pane(), "thermal");
+    assert_eq!(plots.series["Copy"].pane(), "main");
+    assert_eq!(plots.series["A"].color(), Some([229, 115, 115]));
+    assert_eq!(connection.subscriptions, ["a".into(), "b".into()].into());
+    assert!(std::sync::Arc::ptr_eq(
+        &first_observation,
+        plots.series["A"].points[0].measurement.as_ref().unwrap(),
+    ));
     assert!(
         steel
             .eval("(lab/set! \"power\" 9223372036854775808)")
@@ -632,6 +643,14 @@ fn steel_controls_one_socket_async_requests_types_bindings_and_subscriptions() {
         p.series["A"].points.len() == 3
     });
     assert_eq!(plots.series["Copy"].points.len(), 2);
+    assert_eq!(plots.series["A"].segments(), vec![0..2, 2..3]);
+    assert_eq!(plots.series["A"].pane(), "thermal");
+    steel
+        .eval(r#"(plot/reset-color! "A") (plot/pane-remove! "thermal")"#)
+        .unwrap();
+    connection.update(&mut plots);
+    assert_eq!(plots.series["A"].pane(), "main");
+    assert_eq!(plots.series["A"].color(), None);
     assert_eq!(plots.series["A"].segments(), vec![0..2, 2..3]);
     steel
         .eval("(plot/point! \"manual\" 1.0 2.0) (plot/add! \"manual\" \"%\")")

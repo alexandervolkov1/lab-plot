@@ -1,11 +1,14 @@
 //! Presentation uses original samples, never interpolated values across gaps.
 use crate::{
-    plots::{PlotSample, PlotState},
+    plots::{MAIN_PANE, PlotPane, PlotSample, PlotSeries, PlotState},
     tcp_client::{Reading, ScalarValue},
 };
 use chrono::{DateTime, Local, Utc};
 use eframe::egui;
-use egui_plot::{GridInput, GridMark, ItemId, ItemIdSet, PlotTransform};
+use egui_plot::{
+    Corner, GridInput, GridMark, ItemId, ItemIdSet, Legend, Line, Plot, PlotBounds, PlotMemory,
+    PlotPoints, PlotTransform, Points,
+};
 use std::ops::RangeInclusive;
 
 fn local_time(seconds: f64) -> Option<DateTime<Local>> {
@@ -101,8 +104,7 @@ pub fn sample_text(name: &str, unit: &str, sample: &PlotSample) -> Option<String
 /// A shared axis is temporal only when all retained points are observations.
 /// Manual or mixed plots keep their numeric axis.
 pub fn time_axis(plots: &PlotState) -> bool {
-    let mut samples = plots.series.values().flat_map(|s| &s.points).peekable();
-    samples.peek().is_some() && samples.all(|p| p.measurement.is_some())
+    time_bounds(plots.series.iter()).is_some()
 }
 
 pub fn nearest_sample<'a>(
@@ -112,9 +114,19 @@ pub fn nearest_sample<'a>(
     hidden: &ItemIdSet,
     radius: f32,
 ) -> Option<(&'a str, &'a str, &'a PlotSample)> {
+    nearest_in_series(plots.series.iter(), transform, pointer, hidden, radius)
+}
+
+fn nearest_in_series<'a>(
+    series: impl Iterator<Item = (&'a String, &'a PlotSeries)>,
+    transform: &PlotTransform,
+    pointer: egui::Pos2,
+    hidden: &ItemIdSet,
+    radius: f32,
+) -> Option<(&'a str, &'a str, &'a PlotSample)> {
     let mut nearest = None;
     let mut distance = radius * radius;
-    for (name, series) in &plots.series {
+    for (name, series) in series {
         for range in series.segments() {
             if hidden.contains(&ItemId::new((name, series.sample_unit(range.start)))) {
                 continue;
@@ -139,11 +151,510 @@ pub fn nearest_sample<'a>(
     nearest
 }
 
+fn curve_color(series: &PlotSeries) -> egui::Color32 {
+    const COLORS: [[u8; 3]; 5] = [
+        [115, 208, 255],
+        [186, 230, 126],
+        [255, 204, 102],
+        [212, 191, 255],
+        [242, 135, 121],
+    ];
+    let [r, g, b] = series
+        .color()
+        .unwrap_or(COLORS[series.color_index % COLORS.len()]);
+    egui::Color32::from_rgb(r, g, b)
+}
+
+fn pane_series<'a>(
+    plots: &'a PlotState,
+    pane: &'a PlotPane,
+) -> impl Iterator<Item = (&'a String, &'a PlotSeries)> {
+    plots.series.iter().filter(|(_, s)| s.pane() == pane.id)
+}
+
+/// Empty or mixed panes do not participate in the time group.
+fn time_bounds<'a>(
+    series: impl Iterator<Item = (&'a String, &'a PlotSeries)>,
+) -> Option<PlotBounds> {
+    let mut bounds = PlotBounds::NOTHING;
+    let mut has_observations = false;
+    for (_, series) in series {
+        for sample in &series.points {
+            sample.measurement.as_ref()?;
+            bounds.extend_with_x(sample.xy[0]);
+            has_observations = true;
+        }
+    }
+    has_observations.then_some(bounds)
+}
+
+fn pane_plot_id(parent: egui::Id, pane: &PlotPane) -> egui::Id {
+    if pane.id == MAIN_PANE {
+        parent.with("main_plot")
+    } else {
+        parent.with(("plot_pane", &pane.id))
+    }
+}
+
+pub fn show_panes(ui: &mut egui::Ui, plots: &PlotState) {
+    const MIN_STACKED_HEIGHT: f32 = 220.0;
+    let parent = ui.scope_id();
+    let panes = plots.panes();
+    let time_ranges: Vec<_> = panes
+        .iter()
+        .map(|pane| time_bounds(pane_series(plots, pane)))
+        .collect();
+
+    if let [pane] = panes {
+        show_pane(
+            ui,
+            plots,
+            pane,
+            pane_plot_id(parent, pane),
+            time_ranges[0].is_some(),
+            None,
+            None,
+        );
+        return;
+    }
+
+    // Linked manual bounds come from egui_plot. Its auto-fit runs per plot,
+    // so seed every linked pane with the same range across all observations.
+    let observations = || time_ranges.iter().flatten();
+    let time_link = (observations().count() > 1).then(|| {
+        let mut bounds = PlotBounds::NOTHING;
+        for range in observations() {
+            bounds.merge_x(range);
+        }
+        (parent.with("plot_time_axes"), bounds.range_x())
+    });
+    let height = ui.available_height() / panes.len() as f32
+        - ui.text_style_height(&egui::TextStyle::Heading)
+        - 2.0 * ui.spacing().item_spacing.y;
+    let draw = |ui: &mut egui::Ui| {
+        for (pane, range) in panes.iter().zip(time_ranges) {
+            let link = time_link.as_ref().filter(|_| range.is_some());
+            show_pane(
+                ui,
+                plots,
+                pane,
+                pane_plot_id(parent, pane),
+                range.is_some(),
+                link,
+                Some(height.max(MIN_STACKED_HEIGHT)),
+            );
+        }
+    };
+    if height < MIN_STACKED_HEIGHT {
+        egui::ScrollArea::vertical().show(ui, draw);
+    } else {
+        draw(ui);
+    }
+}
+
+fn show_pane(
+    ui: &mut egui::Ui,
+    plots: &PlotState,
+    pane: &PlotPane,
+    plot_id: egui::Id,
+    temporal: bool,
+    time_link: Option<&(egui::Id, RangeInclusive<f64>)>,
+    height: Option<f32>,
+) {
+    ui.add(egui::Label::new(egui::RichText::new(&pane.title).heading()).truncate());
+    let width = ui.available_width();
+    let mut plot = Plot::new(plot_id)
+        .id(plot_id)
+        .legend(Legend::default().position(Corner::LeftTop))
+        .label_formatter(|_| None);
+    if let Some(height) = height {
+        // The scroll area consumes wheel movements when the stack overflows.
+        plot = plot.height(height).allow_scroll(false);
+    }
+    if temporal {
+        plot = plot
+            .x_grid_spacer(egui_plot::uniform_grid_spacer(time_grid_steps))
+            .custom_x_axes(vec![
+                egui_plot::AxisHints::new_x()
+                    .formatter(move |mark, range| format_x_mark(mark, range, width))
+                    .label_spacing(100.0..=130.0),
+            ]);
+    }
+    if let Some((group, range)) = time_link {
+        plot = plot
+            .link_axis(*group, [true, false])
+            .include_x(*range.start())
+            .include_x(*range.end());
+    }
+    let axis_id = plot_id.with("temporal");
+    let stacked = height.is_some();
+    let changed_axis = ui.data_mut(|data| {
+        let previous = data.get_temp::<(bool, bool)>(axis_id);
+        data.insert_temp(axis_id, (temporal, stacked));
+        previous.is_some_and(|(was_temporal, was_stacked)| {
+            (stacked || was_stacked) && was_temporal != temporal
+        })
+    });
+    if changed_axis && let Some(mut memory) = PlotMemory::load(ui.ctx(), plot_id) {
+        // Discard a zoom in the old coordinate system while retaining Y and legend state.
+        memory.auto_bounds.x = true;
+        memory.store(ui.ctx(), plot_id);
+    }
+
+    let response = plot.show(ui, |plot_ui| {
+        for (name, series) in pane_series(plots, pane) {
+            for range in series.segments() {
+                let unit = series.sample_unit(range.start);
+                let label = if unit.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} [{unit}]")
+                };
+                let single = range.len() == 1;
+                let id = (name, unit);
+                let points: PlotPoints = range.map(|i| series.points[i].xy).collect();
+                let color = curve_color(series);
+                if single {
+                    plot_ui.points(Points::new(label, points).id(id).color(color).radius(2.0));
+                } else {
+                    plot_ui.line(
+                        Line::new(label, points)
+                            .id(id)
+                            .color(color)
+                            .allow_hover(false),
+                    );
+                }
+            }
+        }
+    });
+    if response.response.contains_pointer()
+        && !ui.input(|i| i.pointer.any_down())
+        && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
+        && response.transform.frame().contains(pointer)
+    {
+        let hidden = PlotMemory::load(ui.ctx(), plot_id)
+            .map(|m| m.hidden_items)
+            .unwrap_or_default();
+        if let Some((name, unit, sample)) = nearest_in_series(
+            pane_series(plots, pane),
+            &response.transform,
+            pointer,
+            &hidden,
+            12.0,
+        ) && let Some(text) = sample_text(name, unit, sample)
+        {
+            ui.painter().circle_stroke(
+                response.transform.position_from_point(&sample.xy.into()),
+                4.0,
+                egui::Stroke::new(1.5, curve_color(&plots.series[name])),
+            );
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                response.response.layer_id,
+                response.response.id,
+                egui::PopupAnchor::Pointer,
+            )
+            .gap(12.0)
+            .show(|ui| ui.label(text));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{plots::PlotCommand, tcp_client::Measurement};
     use std::sync::Arc;
+
+    fn frame(
+        ctx: &egui::Context,
+        plots: &PlotState,
+        height: f32,
+        events: Vec<egui::Event>,
+    ) -> (egui::Id, Vec<egui::Shape>) {
+        let mut parent = egui::Id::NULL;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(850.0, height),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    parent = ui.scope_id();
+                    show_panes(ui, plots);
+                });
+            },
+        );
+        fn collect(shape: &egui::Shape, dest: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    children.iter().for_each(|shape| collect(shape, dest))
+                }
+                _ => dest.push(shape.clone()),
+            }
+        }
+        let mut shapes = Vec::new();
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut shapes);
+        }
+        output.drop_without_applying_deltas();
+        (parent, shapes)
+    }
+
+    #[test]
+    fn panes_keep_independent_legends_and_use_the_same_color_for_strokes_and_hover() {
+        let ctx = egui::Context::default();
+        let mut plots = PlotState::default();
+        for command in [
+            PlotCommand::PaneAdd {
+                id: "power".into(),
+                title: "Heater power".into(),
+            },
+            PlotCommand::Add {
+                name: "Temperature".into(),
+                unit: "degC".into(),
+            },
+            PlotCommand::Add {
+                name: "Power".into(),
+                unit: "%".into(),
+            },
+            PlotCommand::SetPane {
+                name: "Power".into(),
+                id: "power".into(),
+            },
+            PlotCommand::SetColor {
+                name: "Power".into(),
+                color: Some([229, 115, 115]),
+            },
+        ] {
+            plots.apply(command).unwrap();
+        }
+        for (name, time, value) in [
+            ("Temperature", 20.0, 27.0),
+            ("Power", 1.0, 55.0),
+            ("Power", 2.0, 60.0),
+        ] {
+            plots
+                .apply(PlotCommand::Point {
+                    name: name.into(),
+                    time,
+                    value,
+                })
+                .unwrap();
+        }
+        plots
+            .apply(PlotCommand::Bind {
+                name: "Power".into(),
+                key: "power".into(),
+            })
+            .unwrap();
+        plots
+            .apply(PlotCommand::Point {
+                name: "Power".into(),
+                time: 3.0,
+                value: 65.0,
+            })
+            .unwrap();
+
+        frame(&ctx, &plots, 700.0, vec![]);
+        let (parent, shapes) = frame(&ctx, &plots, 700.0, vec![]);
+        let main_id = pane_plot_id(parent, &plots.panes()[0]);
+        let power_id = pane_plot_id(parent, &plots.panes()[1]);
+        let mut main = PlotMemory::load(&ctx, main_id).unwrap();
+        let power = PlotMemory::load(&ctx, power_id).unwrap();
+        assert_ne!(main_id, power_id);
+        assert!(main.transform().frame().bottom() < power.transform().frame().top());
+        assert!(main.bounds().max()[1] < power.bounds().min()[1]);
+        let legend_in = |label: &str, memory: &PlotMemory| {
+            shapes.iter().any(|shape| {
+                matches!(shape, egui::Shape::Text(text)
+                if text.galley.job.text == label && memory.transform().frame().contains(text.pos))
+            })
+        };
+        assert!(legend_in("Temperature [degC]", &main));
+        assert!(!legend_in("Temperature [degC]", &power));
+        assert!(legend_in("Power [%]", &power));
+        assert!(!legend_in("Power [%]", &main));
+
+        let color = egui::Color32::from_rgb(229, 115, 115);
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Path(path)
+            if path.stroke.color == egui::epaint::ColorMode::Solid(color)))
+        );
+        let point = power.transform().position_from_point(&[3.0, 65.0].into());
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Circle(circle)
+            if circle.fill == color && circle.center.distance(point) < 1.0))
+        );
+
+        // Even a matching hidden legend ID in main has no effect on the power plot.
+        main.hidden_items
+            .insert(ItemId::new((&String::from("Power"), "%")));
+        main.store(&ctx, main_id);
+        plots
+            .apply(PlotCommand::PaneRename {
+                id: "power".into(),
+                title: "Power history".into(),
+            })
+            .unwrap();
+        assert_eq!(pane_plot_id(parent, &plots.panes()[1]), power_id);
+        frame(&ctx, &plots, 700.0, vec![egui::Event::PointerMoved(point)]);
+        let (_, shapes) = frame(&ctx, &plots, 700.0, vec![]);
+        let mut tooltip = false;
+        let mut marker = false;
+        for shape in shapes {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Power\nx = 3\n65 %" => {
+                    tooltip = true
+                }
+                egui::Shape::Circle(circle)
+                    if circle.radius == 4.0
+                        && circle.stroke.color == color
+                        && circle.center.distance(point) < 1.0 =>
+                {
+                    marker = true
+                }
+                _ => {}
+            }
+        }
+        assert!(tooltip);
+        assert!(marker);
+        let mut power = PlotMemory::load(&ctx, power_id).unwrap();
+        power
+            .hidden_items
+            .insert(ItemId::new((&String::from("Power"), "%")));
+        power.store(&ctx, power_id);
+        let (_, shapes) = frame(&ctx, &plots, 700.0, vec![]);
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Text(text)
+            if text.galley.job.text.contains("x = 3")))
+        );
+        plots
+            .apply(PlotCommand::SetColor {
+                name: "Power".into(),
+                color: None,
+            })
+            .unwrap();
+        assert_eq!(
+            curve_color(&plots.series["Power"]),
+            egui::Color32::from_rgb(186, 230, 126)
+        );
+    }
+
+    #[test]
+    fn only_observation_panes_share_x_and_the_stack_can_scroll_to_the_last_pane() {
+        let ctx = egui::Context::default();
+        let mut plots = PlotState::default();
+        for pane in ["thermal", "manual", "empty", "last"] {
+            plots
+                .apply(PlotCommand::PaneAdd {
+                    id: pane.into(),
+                    title: pane.into(),
+                })
+                .unwrap();
+        }
+        let time = 1_794_565_335_000_u64;
+        for (name, pane, offset, value) in [("A", "main", 0, 20.0), ("B", "thermal", 60_000, 500.0)]
+        {
+            for command in [
+                PlotCommand::Add {
+                    name: name.into(),
+                    unit: "V".into(),
+                },
+                PlotCommand::Bind {
+                    name: name.into(),
+                    key: name.into(),
+                },
+                PlotCommand::SetPane {
+                    name: name.into(),
+                    id: pane.into(),
+                },
+            ] {
+                plots.apply(command).unwrap();
+            }
+            for delta in [0, 30_000] {
+                plots.measurement(Measurement {
+                    key: name.into(),
+                    completed_at_unix_ms: time + offset + delta,
+                    reading: Reading::Value {
+                        value: ScalarValue::Float(value),
+                        unit: "V".into(),
+                    },
+                });
+            }
+        }
+        plots
+            .apply(PlotCommand::Point {
+                name: "Manual".into(),
+                time: 9.0,
+                value: 10.0,
+            })
+            .unwrap();
+        plots
+            .apply(PlotCommand::SetPane {
+                name: "Manual".into(),
+                id: "manual".into(),
+            })
+            .unwrap();
+        frame(&ctx, &plots, 690.0, vec![]);
+        let (parent, _) = frame(&ctx, &plots, 690.0, vec![]);
+        let memory =
+            |index| PlotMemory::load(&ctx, pane_plot_id(parent, &plots.panes()[index])).unwrap();
+        assert_eq!(memory(0).bounds().range_x(), memory(1).bounds().range_x());
+        assert!(
+            memory(0)
+                .bounds()
+                .range_x()
+                .contains(&((time + 90_000) as f64 / 1000.0))
+        );
+        assert!(memory(0).bounds().max()[1] < memory(1).bounds().min()[1]);
+        assert!(memory(2).bounds().range_x().contains(&9.0));
+        assert!(memory(2).bounds().max()[0] < 100.0);
+        assert!(memory(3).bounds().is_valid());
+        assert!(memory(4).transform().frame().top() > 690.0);
+
+        let point = memory(1).transform().frame().center();
+        let zoom_before = memory(1).bounds().range_x();
+        frame(
+            &ctx,
+            &plots,
+            690.0,
+            vec![egui::Event::PointerMoved(point), egui::Event::Zoom(2.0)],
+        );
+        frame(&ctx, &plots, 690.0, vec![]);
+        assert_ne!(memory(1).bounds().range_x(), zoom_before);
+        assert_eq!(memory(0).bounds().range_x(), memory(1).bounds().range_x());
+        assert!(memory(0).auto_bounds.y);
+        assert!(!memory(1).auto_bounds.y);
+
+        frame(
+            &ctx,
+            &plots,
+            690.0,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -1800.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            }],
+        );
+        for _ in 0..15 {
+            frame(&ctx, &plots, 690.0, vec![]);
+        }
+        assert!(memory(4).transform().frame().bottom() <= 690.0);
+    }
+
     #[test]
     fn time_labels_validate_range_and_show_date_and_subseconds() {
         for bad in [f64::NAN, f64::INFINITY, f64::MAX, -1.0] {

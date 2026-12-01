@@ -6,15 +6,91 @@ use std::{
 };
 
 pub const MAX_POINTS: usize = 10_000;
+pub const MAIN_PANE: &str = "main";
 
 #[derive(Debug)]
 pub enum PlotCommand {
-    Add { name: String, unit: String },
-    Point { name: String, time: f64, value: f64 },
-    Clear { name: String },
-    Bind { name: String, key: String },
-    Unbind { name: String },
-    Remove { name: String },
+    Add {
+        name: String,
+        unit: String,
+    },
+    Point {
+        name: String,
+        time: f64,
+        value: f64,
+    },
+    Clear {
+        name: String,
+    },
+    Bind {
+        name: String,
+        key: String,
+    },
+    Unbind {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    PaneAdd {
+        id: String,
+        title: String,
+    },
+    PaneRename {
+        id: String,
+        title: String,
+    },
+    PaneRemove {
+        id: String,
+    },
+    SetPane {
+        name: String,
+        id: String,
+    },
+    SetColor {
+        name: String,
+        color: Option<[u8; 3]>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlotPane {
+    pub id: String,
+    pub title: String,
+}
+
+impl PlotPane {
+    pub(crate) fn initial() -> Arc<Vec<Self>> {
+        Arc::new(vec![Self {
+            id: MAIN_PANE.into(),
+            title: "Measurements".into(),
+        }])
+    }
+}
+
+pub(crate) fn pane_id(id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err("Pane ID cannot be empty".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn pane_title(title: &str) -> Result<(), String> {
+    if title.trim().is_empty() {
+        return Err("Pane title cannot be empty".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_color(color: &str) -> Result<[u8; 3], String> {
+    let hex = color
+        .strip_prefix('#')
+        .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Color must have the format #RRGGBB")?;
+    let [_, r, g, b] = u32::from_str_radix(hex, 16)
+        .map_err(|e| e.to_string())?
+        .to_be_bytes();
+    Ok([r, g, b])
 }
 
 pub struct PlotSample {
@@ -31,6 +107,8 @@ pub struct PlotSeries {
     pub points: VecDeque<PlotSample>,
     pub color_index: usize,
     pub error: Option<String>,
+    pane: String,
+    color: Option<[u8; 3]>,
     next_break: bool,
 }
 impl PlotSeries {
@@ -49,6 +127,8 @@ impl PlotSeries {
             points: VecDeque::new(),
             color_index,
             error: None,
+            pane: MAIN_PANE.into(),
+            color: None,
             next_break: true,
         }
     }
@@ -93,13 +173,52 @@ impl PlotSeries {
             _ => &self.unit,
         }
     }
+
+    pub fn pane(&self) -> &str {
+        &self.pane
+    }
+
+    pub fn color(&self) -> Option<[u8; 3]> {
+        self.color
+    }
 }
 
-#[derive(Default)]
 pub struct PlotState {
     pub series: BTreeMap<String, PlotSeries>,
+    panes: Arc<Vec<PlotPane>>,
 }
+
+impl Default for PlotState {
+    fn default() -> Self {
+        Self {
+            series: BTreeMap::new(),
+            panes: PlotPane::initial(),
+        }
+    }
+}
+
 impl PlotState {
+    pub fn panes(&self) -> &[PlotPane] {
+        &self.panes
+    }
+
+    pub(crate) fn pane_snapshot(&self) -> Arc<Vec<PlotPane>> {
+        self.panes.clone()
+    }
+
+    fn pane_index(&self, id: &str) -> Result<usize, String> {
+        self.panes
+            .iter()
+            .position(|pane| pane.id == id)
+            .ok_or_else(|| format!("Unknown plot pane: {id}"))
+    }
+
+    fn series_mut(&mut self, name: &str) -> Result<&mut PlotSeries, String> {
+        self.series
+            .get_mut(name)
+            .ok_or_else(|| format!("Unknown curve: {name}"))
+    }
+
     pub fn apply(&mut self, command: PlotCommand) -> Result<(), String> {
         match command {
             PlotCommand::Add { name, unit } => {
@@ -127,10 +246,7 @@ impl PlotState {
                 }
             }
             PlotCommand::Bind { name, key } => {
-                let series = self
-                    .series
-                    .get_mut(&name)
-                    .ok_or_else(|| format!("Unknown curve: {name}"))?;
+                let series = self.series_mut(&name)?;
                 if series.key.as_ref() != Some(&key) {
                     series.next_break = true;
                 }
@@ -138,16 +254,42 @@ impl PlotState {
                 series.error = None;
             }
             PlotCommand::Unbind { name } => {
-                let series = self
-                    .series
-                    .get_mut(&name)
-                    .ok_or_else(|| format!("Unknown curve: {name}"))?;
+                let series = self.series_mut(&name)?;
                 series.key = None;
                 series.next_break = true;
                 series.error = None;
             }
             PlotCommand::Remove { name } => {
                 self.series.remove(&name);
+            }
+            PlotCommand::PaneAdd { id, title } => {
+                pane_id(&id)?;
+                pane_title(&title)?;
+                if self.panes.iter().all(|pane| pane.id != id) {
+                    Arc::make_mut(&mut self.panes).push(PlotPane { id, title });
+                }
+            }
+            PlotCommand::PaneRename { id, title } => {
+                pane_title(&title)?;
+                let index = self.pane_index(&id)?;
+                Arc::make_mut(&mut self.panes)[index].title = title;
+            }
+            PlotCommand::PaneRemove { id } => {
+                if id == MAIN_PANE {
+                    return Err("Cannot remove the main plot pane".into());
+                }
+                let index = self.pane_index(&id)?;
+                Arc::make_mut(&mut self.panes).remove(index);
+                for series in self.series.values_mut().filter(|series| series.pane == id) {
+                    series.pane = MAIN_PANE.into();
+                }
+            }
+            PlotCommand::SetPane { name, id } => {
+                self.pane_index(&id)?;
+                self.series_mut(&name)?.pane = id;
+            }
+            PlotCommand::SetColor { name, color } => {
+                self.series_mut(&name)?.color = color;
             }
         }
         Ok(())
@@ -217,5 +359,201 @@ impl PlotState {
             }
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_order_rename_duplicates_and_invalid_commands() {
+        let mut plots = PlotState::default();
+        assert_eq!(plots.panes()[0].id, MAIN_PANE);
+        for (id, title) in [("z", "First"), ("a", "Second"), ("z", "Ignored")] {
+            plots
+                .apply(PlotCommand::PaneAdd {
+                    id: id.into(),
+                    title: title.into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(plots.panes()[1].title, "First");
+        plots
+            .apply(PlotCommand::PaneRename {
+                id: "z".into(),
+                title: "New title".into(),
+            })
+            .unwrap();
+        assert_eq!(plots.panes()[1].title, "New title");
+
+        for (command, diagnostic) in [
+            (
+                PlotCommand::PaneAdd {
+                    id: " \t".into(),
+                    title: "Title".into(),
+                },
+                "Pane ID cannot be empty",
+            ),
+            (
+                PlotCommand::PaneRename {
+                    id: "z".into(),
+                    title: " ".into(),
+                },
+                "Pane title cannot be empty",
+            ),
+            (
+                PlotCommand::PaneRename {
+                    id: "unknown".into(),
+                    title: "Title".into(),
+                },
+                "Unknown plot pane: unknown",
+            ),
+            (
+                PlotCommand::PaneRemove {
+                    id: "unknown".into(),
+                },
+                "Unknown plot pane: unknown",
+            ),
+            (
+                PlotCommand::PaneRemove {
+                    id: MAIN_PANE.into(),
+                },
+                "Cannot remove the main plot pane",
+            ),
+            (
+                PlotCommand::SetPane {
+                    name: "unknown".into(),
+                    id: "z".into(),
+                },
+                "Unknown curve: unknown",
+            ),
+            (
+                PlotCommand::SetColor {
+                    name: "unknown".into(),
+                    color: None,
+                },
+                "Unknown curve: unknown",
+            ),
+        ] {
+            assert_eq!(plots.apply(command).unwrap_err(), diagnostic);
+        }
+        let ids: Vec<_> = plots.panes().iter().map(|pane| pane.id.as_str()).collect();
+        assert_eq!(ids, [MAIN_PANE, "z", "a"]);
+        assert_eq!(plots.panes()[1].title, "New title");
+    }
+
+    #[test]
+    fn moves_colors_and_pane_deletion_preserve_sample_storage_and_breaks() {
+        let mut plots = PlotState::default();
+        for command in [
+            PlotCommand::Add {
+                name: "Heater".into(),
+                unit: "degC".into(),
+            },
+            PlotCommand::Bind {
+                name: "Heater".into(),
+                key: "heater".into(),
+            },
+            PlotCommand::PaneAdd {
+                id: "other".into(),
+                title: "Other".into(),
+            },
+        ] {
+            plots.apply(command).unwrap();
+        }
+        let observation = |time| Measurement {
+            key: "heater".into(),
+            completed_at_unix_ms: time,
+            reading: Reading::Value {
+                value: ScalarValue::Integer(i64::MAX),
+                unit: "degC".into(),
+            },
+        };
+        assert!(plots.measurement(observation(1_234)).is_empty());
+        plots.break_key("heater");
+        let series = &plots.series["Heater"];
+        assert_eq!(series.pane(), MAIN_PANE);
+        let points = series.points.as_slices().0.as_ptr();
+        let original = series.points[0].measurement.clone().unwrap();
+        let automatic = series.color_index;
+        assert_eq!(
+            plots
+                .apply(PlotCommand::SetPane {
+                    name: "Heater".into(),
+                    id: "missing".into()
+                })
+                .unwrap_err(),
+            "Unknown plot pane: missing"
+        );
+        plots
+            .apply(PlotCommand::SetPane {
+                name: "Heater".into(),
+                id: "other".into(),
+            })
+            .unwrap();
+        plots
+            .apply(PlotCommand::PaneAdd {
+                id: "other".into(),
+                title: "Ignored".into(),
+            })
+            .unwrap();
+        assert_eq!(plots.series["Heater"].pane(), "other");
+        for expected in [Some([1, 2, 3]), Some([127, 128, 255]), None] {
+            plots
+                .apply(PlotCommand::SetColor {
+                    name: "Heater".into(),
+                    color: expected,
+                })
+                .unwrap();
+            assert_eq!(plots.series["Heater"].color(), expected);
+        }
+        let series = &plots.series["Heater"];
+        assert_eq!(series.points.as_slices().0.as_ptr(), points);
+        assert_eq!(series.points[0].xy, [1.234, i64::MAX as f64]);
+        assert!(Arc::ptr_eq(
+            series.points[0].measurement.as_ref().unwrap(),
+            &original
+        ));
+        assert_eq!(series.key.as_deref(), Some("heater"));
+        assert_eq!(series.unit, "degC");
+        assert_eq!(series.color_index, automatic);
+        assert!(plots.measurement(observation(2_345)).is_empty());
+        assert_eq!(plots.series["Heater"].segments(), [0..1, 1..2]);
+        plots
+            .apply(PlotCommand::PaneRemove { id: "other".into() })
+            .unwrap();
+        assert!(plots.measurement(observation(3_456)).is_empty());
+        let series = &plots.series["Heater"];
+        assert_eq!(series.pane(), MAIN_PANE);
+        assert_eq!(series.segments(), [0..1, 1..3]);
+        assert_eq!(
+            series.points[1]
+                .measurement
+                .as_ref()
+                .unwrap()
+                .completed_at_unix_ms,
+            2_345
+        );
+        assert_eq!(series.sample_unit(2), "degC");
+        assert_eq!(plots.panes().len(), 1);
+    }
+
+    #[test]
+    fn color_format_is_exact_and_case_insensitive() {
+        assert_eq!(parse_color("#e5737A").unwrap(), [229, 115, 122]);
+        assert_eq!(parse_color("#000000").unwrap(), [0, 0, 0]);
+        for bad in [
+            "",
+            "E57373",
+            "#E57",
+            "#E57373ff",
+            "#E5737z",
+            "#+12345",
+            "#E5é73",
+            "#E57373 ",
+        ] {
+            assert!(parse_color(bad).is_err(), "accepted {bad:?}");
+        }
     }
 }

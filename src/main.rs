@@ -1,12 +1,9 @@
 use eframe::egui;
-use egui_plot::{Corner, Legend, Line, Plot, PlotPoints, Points};
 #[cfg(test)]
 use lab_plot::plots::{MAX_POINTS, PlotCommand};
 use lab_plot::{
     integration::{EVENTS_PER_FRAME, Integration, Phase},
-    plot_display::{
-        format_x_mark, measurement_time, nearest_sample, sample_text, time_axis, time_grid_steps,
-    },
+    plot_display::{measurement_time, show_panes},
     plots::PlotState,
     steel_api::{register_lab_functions, register_plot_functions},
 };
@@ -16,19 +13,6 @@ mod repl;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
-fn series_color(index: usize) -> egui::Color32 {
-    use egui::Color32;
-
-    let colors = [
-        Color32::from_rgb(115, 208, 255), // голубой
-        Color32::from_rgb(186, 230, 126), // зелёный
-        Color32::from_rgb(255, 204, 102), // жёлтый
-        Color32::from_rgb(212, 191, 255), // фиолетовый
-        Color32::from_rgb(242, 135, 121), // красный
-    ];
-
-    colors[index % colors.len()]
-}
 
 struct LabPlot {
     repl: repl::Repl,
@@ -87,82 +71,7 @@ impl LabPlot {
             );
             stream_warning(ui, &self.connection);
 
-            let plot_id = ui.make_persistent_id("main_plot");
-            let width = ui.available_width();
-            let mut plot = Plot::new("main_plot")
-                .id(plot_id)
-                .legend(Legend::default().position(Corner::LeftTop))
-                .label_formatter(|_| None);
-            if time_axis(&self.plots) {
-                plot = plot
-                    .x_grid_spacer(egui_plot::uniform_grid_spacer(time_grid_steps))
-                    .custom_x_axes(vec![
-                        // custom_x_axes replaces the axis, including its formatter.
-                        egui_plot::AxisHints::new_x()
-                            .formatter(move |mark, range| format_x_mark(mark, range, width))
-                            .label_spacing(100.0..=130.0),
-                    ]);
-            }
-            let response = plot.show(ui, |plot_ui| {
-                for (name, series) in &self.plots.series {
-                    if series.points.is_empty() {
-                        continue;
-                    }
-
-                    for range in series.segments() {
-                        let unit = series.sample_unit(range.start);
-                        let label = if unit.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{name} [{unit}]")
-                        };
-                        let single = range.len() == 1;
-                        let id = (name, unit);
-                        let points: PlotPoints = range.map(|i| series.points[i].xy).collect();
-                        let color = series_color(series.color_index);
-                        if single {
-                            plot_ui
-                                .points(Points::new(label, points).id(id).color(color).radius(2.0));
-                        } else {
-                            plot_ui.line(
-                                Line::new(label, points)
-                                    .id(id)
-                                    .color(color)
-                                    .allow_hover(false),
-                            );
-                        }
-                    }
-                }
-            });
-            if response.response.contains_pointer()
-                && !ui.input(|i| i.pointer.any_down())
-                && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
-                && response.transform.frame().contains(pointer)
-            {
-                let hidden = egui_plot::PlotMemory::load(ui.ctx(), plot_id)
-                    .map(|m| m.hidden_items)
-                    .unwrap_or_default();
-                if let Some((name, unit, sample)) =
-                    nearest_sample(&self.plots, &response.transform, pointer, &hidden, 12.0)
-                    && let Some(text) = sample_text(name, unit, sample)
-                {
-                    ui.painter().circle_stroke(
-                        response.transform.position_from_point(&sample.xy.into()),
-                        4.0,
-                        egui::Stroke::new(1.5, series_color(self.plots.series[name].color_index)),
-                    );
-                    egui::Tooltip::always_open(
-                        ui.ctx().clone(),
-                        response.response.layer_id,
-                        response.response.id,
-                        egui::PopupAnchor::Pointer,
-                    )
-                    .gap(12.0)
-                    .show(|ui| {
-                        ui.label(text);
-                    });
-                }
-            }
+            show_panes(ui, &self.plots);
         });
 
         if self.repl_visible {
