@@ -846,6 +846,7 @@ fn steel_ws_tcp_switch_keeps_history_gaps_and_ack_measurement_order() {
             c.phase() == Phase::Ready
         });
         assert!(integration.subscriptions.is_empty());
+        assert_eq!(integration.measurements().iter().len(), 0);
         eval_tx
             .send(r#"(lab/subscribe! '("a" "b"))"#.into())
             .unwrap();
@@ -854,6 +855,19 @@ fn steel_ws_tcp_switch_keeps_history_gaps_and_ack_measurement_order() {
                 && p.series["B"].points.len() == iteration + 1
         });
         assert_eq!(plots.series["A"].segments().len(), iteration + 1);
+        for (index, (key, name)) in [("a", "A"), ("b", "B")].into_iter().enumerate() {
+            let entry = integration.measurements().get(key).unwrap();
+            let plotted = plots.series[name]
+                .points
+                .back()
+                .unwrap()
+                .measurement
+                .as_ref()
+                .unwrap();
+            assert!(std::sync::Arc::ptr_eq(&entry.measurement, plotted));
+            assert_eq!(entry.connection, iteration as u64 + 1);
+            assert_eq!(entry.sequence, (iteration * 2 + index + 1) as u64);
+        }
         assert_eq!(reply_rx.recv_timeout(WAIT).unwrap(), vec!["(\"a\" \"b\")"]);
         eval_tx.send("(lab/disconnect!)".into()).unwrap();
         assert_eq!(reply_rx.recv_timeout(WAIT).unwrap(), vec!["#true"]);
@@ -861,7 +875,7 @@ fn steel_ws_tcp_switch_keeps_history_gaps_and_ack_measurement_order() {
             c.phase() == Phase::Stopped
         });
         assert!(integration.subscriptions.is_empty());
-        assert!(integration.boolean_signals.is_empty());
+        assert_eq!(integration.measurements().iter().len(), 0);
         done_tx.send(()).unwrap();
         task.join().unwrap();
     }

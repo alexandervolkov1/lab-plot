@@ -6,6 +6,7 @@ use lab_plot::{
     plot_display::{measurement_time, show_panes},
     plots::PlotState,
     steel_api::{register_lab_functions, register_plot_functions, register_ui_functions},
+    tcp_client::{Reading, ScalarValue},
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -227,23 +228,38 @@ fn journal_current_state(ui: &mut egui::Ui, connection: &Integration, plots: &Pl
     }
 
     ui.strong("Boolean signals");
-    if connection.boolean_signals.is_empty() {
+    let mut booleans = connection
+        .measurements()
+        .iter()
+        .filter_map(|(key, entry)| match &entry.measurement.reading {
+            Reading::Value {
+                value: ScalarValue::Boolean(value),
+                ..
+            } => Some((key, value, entry.measurement.completed_at_unix_ms)),
+            _ => None,
+        })
+        .peekable();
+    if booleans.peek().is_none() {
         ui.weak("No current Boolean observations");
     }
-    for (key, state) in &connection.boolean_signals {
-        let time = measurement_time(state.completed_at_unix_ms)
-            .unwrap_or_else(|| "invalid timestamp".into());
-        ui.label(format!(
-            "{key}: {}\n{time} ({} Unix ms)",
-            state.value, state.completed_at_unix_ms
-        ));
+    for (key, value, timestamp) in booleans {
+        let time = measurement_time(timestamp).unwrap_or_else(|| "invalid timestamp".into());
+        ui.label(format!("{key}: {value}\n{time} ({timestamp} Unix ms)"));
     }
 
     ui.strong("Read errors");
-    if connection.signal_errors.is_empty() {
+    let mut errors = connection
+        .measurements()
+        .iter()
+        .filter_map(|(key, entry)| match &entry.measurement.reading {
+            Reading::Error(error) => Some((key, error)),
+            _ => None,
+        })
+        .peekable();
+    if errors.peek().is_none() {
         ui.weak("No read errors");
     }
-    for (key, error) in &connection.signal_errors {
+    for (key, error) in errors {
         ui.colored_label(ui.visuals().error_fg_color, format!("{key}: {error}"));
     }
     // Curve diagnostics also live in state, so they survive message eviction.
@@ -840,12 +856,12 @@ mod tests {
         assert!(journal_text(&mut app).contains("No confirmed subscriptions"));
         gate_tx.send(()).unwrap();
         app.journal_visible = false;
-        pump_app(&ctx, &mut app, |c| c.boolean_signals.len() == 2);
+        pump_app(&ctx, &mut app, |c| c.measurements().iter().len() == 2);
         let text = draw_text(&ctx, [900.0, 600.0], |ui| app.update_ui(ui));
         for hidden in ["enabled", "fault", "Boolean", "subscriptions"] {
             assert!(!text.contains(hidden), "unexpected {hidden}: {text}");
         }
-        assert_eq!(app.connection.boolean_signals.len(), 2);
+        assert_eq!(app.connection.measurements().iter().len(), 2);
         app.journal_visible = true;
         let text = journal_text(&mut app);
         assert!(text.contains("Confirmed subscriptions\nenabled\nfault\nBoolean signals"));
@@ -859,6 +875,7 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
+        assert!(text.contains(&measurement_time(1000).unwrap()));
         let history_len = app.connection.journal.len();
         let mut input = egui::RawInput::default();
         input
@@ -874,7 +891,7 @@ mod tests {
         assert!(!app.journal_visible);
         assert_eq!(app.connection.journal.len(), history_len);
         assert_eq!(app.connection.subscriptions.len(), 2);
-        assert_eq!(app.connection.boolean_signals.len(), 2);
+        assert_eq!(app.connection.measurements().iter().len(), 2);
         assert_eq!(app.connection.phase(), Phase::Ready);
         assert!(!app.connection.is_closed());
 
@@ -883,8 +900,35 @@ mod tests {
             c.journal.iter().any(|e| e.request_id() == Some(3))
         });
         assert!(!app.journal_visible);
-        assert!(!app.connection.boolean_signals["enabled"].value);
-        assert_eq!(app.connection.signal_errors["fault"], "read failed");
+        assert!(matches!(
+            app.connection
+                .measurements()
+                .get("enabled")
+                .unwrap()
+                .measurement
+                .reading,
+            Reading::Value {
+                value: ScalarValue::Boolean(false),
+                ..
+            }
+        ));
+        assert_eq!(
+            app.connection
+                .measurements()
+                .get("fault")
+                .unwrap()
+                .measurement
+                .reading,
+            Reading::Error("read failed".into())
+        );
+        let main = draw_text(&ctx, [900.0, 600.0], |ui| app.update_ui(ui));
+        assert!(!main.contains("read failed"));
+        assert!(
+            app.connection
+                .journal
+                .iter()
+                .any(|entry| entry.text().contains("fault at 2000: read failed"))
+        );
         app.journal_visible = true;
         let text = journal_text(&mut app);
         for expected in [
@@ -951,9 +995,7 @@ mod tests {
         sender.disconnect().unwrap();
         pump_app(&ctx, &mut app, |c| c.phase() == Phase::Stopped);
         assert!(app.connection.subscriptions.is_empty());
-        assert!(app.connection.boolean_signals.is_empty());
-        // Existing disconnect rules retain read errors until a fresh connection.
-        assert_eq!(app.connection.signal_errors["fault"], "read failed");
+        assert_eq!(app.connection.measurements().iter().len(), 0);
         app.journal_visible = true;
         let text = journal_text(&mut app);
         for expected in [
@@ -961,6 +1003,7 @@ mod tests {
             "No confirmed subscriptions",
             "No current Boolean observations",
             "Measurement stream: Stopped",
+            "No read errors",
             "Reason: Shutdown",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
@@ -1022,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_displays_current_values_timestamps_and_errors_without_messages() {
+    fn journal_displays_curve_diagnostics_without_messages() {
         let ctx = egui::Context::default();
         let mut connection = Integration::default();
         let mut plots = PlotState::default();
@@ -1035,15 +1078,6 @@ mod tests {
         plots.series.get_mut("temperature").unwrap().error = Some("unit mismatch".into());
         connection.reason = Some("connection details".into());
         connection.subscriptions.insert("enabled".into());
-        for (key, value) in [("enabled", true), ("fault", false)] {
-            connection.boolean_signals.insert(
-                key.into(),
-                lab_plot::integration::BooleanState {
-                    value,
-                    completed_at_unix_ms: 1234,
-                },
-            );
-        }
         let draw = |connection: &Integration| {
             draw_text(&ctx, [900.0, 1100.0], |ui| {
                 journal_viewport_ui(ui, connection, &plots, &mut true);
@@ -1055,27 +1089,14 @@ mod tests {
             "Messages",
             "Confirmed subscriptions",
             "Boolean signals",
-            "enabled: true",
-            "fault: false",
-            "1234 Unix ms",
+            "No current Boolean observations",
+            "No read errors",
             "Reason: connection details",
             "Curve temperature: unit mismatch",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
-        assert!(text.contains(&measurement_time(1234).unwrap()));
         assert!(connection.journal.is_empty());
-        connection.boolean_signals.remove("enabled");
-        connection
-            .signal_errors
-            .insert("enabled".into(), "read failed".into());
-        let text = draw(&connection);
-        assert!(!text.contains("enabled: true"));
-        assert!(text.contains("enabled: read failed"));
-        connection.begin_close();
-        let text = draw(&connection);
-        assert!(text.contains("No current Boolean observations"));
-        assert!(!text.contains("fault: false"));
         connection.stream_error = Some("observation_data_lost".into());
         let text = draw(&connection);
         assert!(text.contains("Stream stopped: observation_data_lost"));
@@ -1270,9 +1291,6 @@ mod tests {
         app.connection
             .subscriptions
             .insert("subscription_only".into());
-        app.connection
-            .signal_errors
-            .insert("failed_parameter".into(), "read failed".into());
         app.connection.reason = Some("ordinary connection details".into());
         app.connection.journal.push_back(JournalEntry {
             connection: 1,
@@ -1301,8 +1319,6 @@ mod tests {
                 "Subscriptions",
                 "subscription_only",
                 "Boolean",
-                "failed_parameter",
-                "read failed",
                 "curve read error",
                 "ordinary connection details",
                 "history only",

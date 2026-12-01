@@ -238,11 +238,17 @@ impl Client {
         lock(&self.sender.shared).state.clone()
     }
     pub fn try_recv(&self) -> Option<ClientEvent> {
+        self.try_recv_with_readiness().map(|(event, _)| event)
+    }
+    /// Sample readiness while removing the event so intake can reject backlog
+    /// even if the worker starts stopping during a GUI frame.
+    pub(crate) fn try_recv_with_readiness(&self) -> Option<(ClientEvent, bool)> {
         let mut shared = lock(&self.sender.shared);
         shared
             .events
             .pop_front()
             .or_else(|| shared.terminal.pop_front())
+            .map(|event| (event, shared.state == ClientState::Ready))
     }
     /// Signals shutdown without waiting. Useful on a GUI thread.
     pub fn request_shutdown(&self) {

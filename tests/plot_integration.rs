@@ -20,6 +20,9 @@ fn sample(key: &str, value: ScalarValue, unit: &str, time: u64) -> Measurement {
         },
     }
 }
+fn current<'a>(connection: &'a Integration, key: &str) -> &'a Measurement {
+    &connection.measurements().get(key).expect(key).measurement
+}
 fn add(plots: &mut PlotState, name: &str, key: &str) {
     plots
         .apply(PlotCommand::Add {
@@ -56,6 +59,7 @@ fn pump(
 }
 fn close(connection: &mut Integration, plots: &mut PlotState) {
     connection.begin_close();
+    assert_eq!(connection.measurements().iter().len(), 0);
     pump(connection, plots, |c, _| c.is_closed());
 }
 
@@ -773,10 +777,15 @@ fn read_errors_failed_subscription_and_runtime_timeout_remain_visible() {
     });
     release_tx.send(()).unwrap();
     pump(&mut connection, &mut plots, |c, _| {
-        c.signal_errors.contains_key("a")
+        matches!(current(c, "a").reading, Reading::Error(_))
     });
     assert_eq!(plots.series["A"].points.len(), 1);
     assert_eq!(plots.series["A"].error.as_deref(), Some("Empty response"));
+    assert_eq!(
+        current(&connection, "a").reading,
+        Reading::Error("Empty response".into())
+    );
+    assert_eq!(current(&connection, "a").completed_at_unix_ms, 2000);
     sender
         .request(Request::Subscribe {
             keys: vec!["b".into()],
@@ -810,7 +819,10 @@ fn read_errors_failed_subscription_and_runtime_timeout_remain_visible() {
         p.series["A"].points.len() == 2
     });
     assert_eq!(plots.series["A"].segments(), vec![0..1, 1..2]);
-    assert!(connection.signal_errors.is_empty());
+    assert_eq!(
+        current(&connection, "a").reading,
+        sample("a", ScalarValue::Integer(3), "degC", 3000).reading
+    );
     close(&mut connection, &mut plots);
     server.join().unwrap();
 }
@@ -834,10 +846,19 @@ fn stream_failures_stop_points_and_finalize_set_without_retry() {
                 read(&mut socket),
                 json!({"id":3,"op":"set","key":"power","value":20})
             );
+            send(
+                &mut socket,
+                json!({"event":"measurement","status":"ok","key":"a","value":2,"unit":"degC","completed_at_unix_ms":2000}),
+            );
             if let Some(error) = error {
                 send(&mut socket, json!({"status":"error","error":error}));
-                until_closed(&mut socket);
+            } else {
+                socket
+                    .get_mut()
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap();
             }
+            until_closed(&mut socket);
         });
         let mut connection = Integration::default();
         let mut plots = PlotState::default();
@@ -861,9 +882,13 @@ fn stream_failures_stop_points_and_finalize_set_without_retry() {
                 value: ScalarValue::Integer(20),
             })
             .unwrap();
+        // Drain only after the worker has closed the stream, leaving the
+        // earlier measurement in its backlog.
+        server.join().unwrap();
         pump(&mut connection, &mut plots, |c, _| {
             c.phase() == Phase::Stopped
         });
+        assert_eq!(connection.measurements().iter().len(), 0);
         assert!(connection.stream_error.is_some());
         assert_eq!(plots.series["A"].points.len(), 1);
         let finals: Vec<_> = connection
@@ -895,7 +920,7 @@ fn stream_failures_stop_points_and_finalize_set_without_retry() {
         assert_eq!(connection.stream_error, persistent);
         assert!(connection.evicted > 0);
         assert!(sender.request(Request::Ping).is_err());
-        server.join().unwrap();
+        assert_eq!(connection.measurements().iter().len(), 0);
     }
 }
 
@@ -1129,18 +1154,18 @@ fn mixed_scalar_requests_and_steel_plot_controls_share_one_socket() {
         2
     );
     pump(&mut connection, &mut plots, |c, p| {
-        c.boolean_signals.len() == 2 && p.series["Float"].points.len() == 1
+        c.measurements().iter().len() == 4 && p.series["Float"].points.len() == 1
     });
     assert_eq!(connection.phase(), Phase::Ready);
     assert_eq!(
-        connection.boolean_signals["enabled"],
-        BooleanState {
-            value: true,
-            completed_at_unix_ms: 1234
-        }
+        current(&connection, "enabled"),
+        &sample("enabled", ScalarValue::Boolean(true), "", 1234)
     );
-    assert!(!connection.boolean_signals["fault"].value);
-    assert!(!connection.boolean_signals.contains_key("unsubscribed"));
+    assert_eq!(
+        current(&connection, "fault"),
+        &sample("fault", ScalarValue::Boolean(false), "", 1234)
+    );
+    assert!(connection.measurements().get("unsubscribed").is_none());
     steel
         .eval(r#"(plot/add! "Late binding" "") (plot/bind! "Late binding" "enabled")"#)
         .unwrap();
@@ -1215,10 +1240,10 @@ fn mixed_scalar_requests_and_steel_plot_controls_share_one_socket() {
     pump(&mut connection, &mut plots, |c, _| {
         (3..=10).all(|id| has_result(c, id))
     });
-    assert!(connection.boolean_signals["enabled"].value); // get is a journal result, not a stream update.
+    // A get reply is journaled without replacing the subscribed observation.
     assert_eq!(
-        connection.boolean_signals["enabled"].completed_at_unix_ms,
-        1234
+        current(&connection, "enabled"),
+        &sample("enabled", ScalarValue::Boolean(true), "", 1234)
     );
     let get = connection
         .journal
@@ -1236,7 +1261,7 @@ fn mixed_scalar_requests_and_steel_plot_controls_share_one_socket() {
     assert!(results[0].text().contains("outcome_unknown"));
     assert_eq!(connection.phase(), Phase::Ready);
     close(&mut connection, &mut plots);
-    assert!(connection.boolean_signals.is_empty());
+    assert_eq!(connection.measurements().iter().len(), 0);
     server.join().unwrap();
     steel.stop();
 }
@@ -1278,6 +1303,16 @@ fn boolean_read_error_recovery_and_unsubscribe_update_current_states_after_ack()
             &mut socket,
             json!({"id":6,"status":"error","error":"runtime_timeout"}),
         );
+        assert_eq!(
+            read(&mut socket),
+            json!({"id":7,"op":"subscribe","keys":["enabled"]})
+        );
+        send(
+            &mut socket,
+            json!({"id":7,"status":"ok","keys":["enabled","fault"]}),
+        );
+        gate_rx.recv_timeout(WAIT).unwrap();
+        send(&mut socket, observation("enabled", json!(false), 5000));
         until_closed(&mut socket);
     });
     let mut connection = Integration::default();
@@ -1293,46 +1328,76 @@ fn boolean_read_error_recovery_and_unsubscribe_update_current_states_after_ack()
         })
         .unwrap();
     pump(&mut connection, &mut plots, |c, _| {
-        c.boolean_signals.len() == 2
+        c.measurements().iter().len() == 2
     });
     sender.request(Request::Ping).unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 3));
-    assert!(!connection.boolean_signals.contains_key("enabled"));
-    assert!(connection.boolean_signals.contains_key("fault"));
-    assert_eq!(connection.signal_errors["enabled"], "Boolean read failed");
+    assert_eq!(
+        current(&connection, "enabled").reading,
+        Reading::Error("Boolean read failed".into())
+    );
+    assert_eq!(current(&connection, "enabled").completed_at_unix_ms, 2000);
+    assert_eq!(
+        current(&connection, "fault"),
+        &sample("fault", ScalarValue::Boolean(false), "", 1000)
+    );
     sender.request(Request::Ping).unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 4));
     assert_eq!(
-        connection.boolean_signals["enabled"],
-        BooleanState {
-            value: false,
-            completed_at_unix_ms: 3000
-        }
+        current(&connection, "enabled"),
+        &sample("enabled", ScalarValue::Boolean(false), "", 3000)
     );
-    assert!(!connection.signal_errors.contains_key("enabled"));
     sender
         .request(Request::Unsubscribe {
             keys: vec!["enabled".into()],
         })
         .unwrap();
     pump(&mut connection, &mut plots, |c, _| {
-        c.boolean_signals["enabled"].completed_at_unix_ms == 4000
+        current(c, "enabled").completed_at_unix_ms == 4000
     });
     assert!(connection.subscriptions.contains("enabled"));
     gate_tx.send(()).unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 5));
-    assert!(!connection.boolean_signals.contains_key("enabled"));
+    assert!(connection.measurements().get("enabled").is_none());
     sender
         .request(Request::Unsubscribe {
             keys: vec!["fault".into()],
         })
         .unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 6));
-    assert_eq!(connection.boolean_signals.len(), 1);
-    assert!(connection.boolean_signals.contains_key("fault"));
+    assert_eq!(connection.measurements().iter().len(), 1);
+    assert_eq!(
+        current(&connection, "fault"),
+        &sample("fault", ScalarValue::Boolean(false), "", 1000)
+    );
     assert!(connection.subscriptions.contains("fault")); // failed unsubscribe retains state
+    let retained = connection.measurements().get("fault").unwrap().sequence;
+    sender
+        .request(Request::Subscribe {
+            keys: vec!["enabled".into()],
+        })
+        .unwrap();
+    pump(&mut connection, &mut plots, |c, _| has_result(c, 7));
+    assert!(connection.subscriptions.contains("enabled"));
+    assert!(connection.measurements().get("enabled").is_none());
+    assert_eq!(
+        connection.measurements().get("fault").unwrap().sequence,
+        retained
+    );
+    gate_tx.send(()).unwrap();
+    pump(&mut connection, &mut plots, |c, _| {
+        c.measurements().get("enabled").is_some()
+    });
+    assert_eq!(
+        current(&connection, "enabled"),
+        &sample("enabled", ScalarValue::Boolean(false), "", 5000)
+    );
+    assert_eq!(
+        connection.measurements().get("enabled").unwrap().sequence,
+        6
+    );
     close(&mut connection, &mut plots);
-    assert!(connection.boolean_signals.is_empty());
+    assert_eq!(connection.measurements().iter().len(), 0);
     server.join().unwrap();
 }
 
@@ -1364,7 +1429,7 @@ fn boolean_disconnect_reconnect_requires_fresh_subscription_and_measurement() {
         pump(&mut connection, &mut plots, |c, _| {
             c.phase() == Phase::Ready
         });
-        assert!(connection.boolean_signals.is_empty());
+        assert_eq!(connection.measurements().iter().len(), 0);
         assert!(connection.subscriptions.is_empty());
         assert_eq!(connection.connection, number);
         sender.request(Request::Ping).unwrap();
@@ -1374,18 +1439,23 @@ fn boolean_disconnect_reconnect_requires_fresh_subscription_and_measurement() {
             })
             .unwrap();
         pump(&mut connection, &mut plots, |c, _| {
-            c.boolean_signals.len() == 1
+            c.measurements().iter().len() == 1
         });
         assert_eq!(
-            connection.boolean_signals["enabled"],
-            BooleanState {
-                value: number == 1,
-                completed_at_unix_ms: number * 1000
-            }
+            current(&connection, "enabled"),
+            &sample(
+                "enabled",
+                ScalarValue::Boolean(number == 1),
+                "",
+                number * 1000
+            )
         );
+        let entry = connection.measurements().get("enabled").unwrap();
+        assert_eq!(entry.connection, number);
+        assert_eq!(entry.sequence, number);
         sender.disconnect().unwrap();
         connection.update(&mut plots);
-        assert!(connection.boolean_signals.is_empty());
+        assert_eq!(connection.measurements().iter().len(), 0);
         pump(&mut connection, &mut plots, |c, _| {
             c.phase() == Phase::Stopped
         });
@@ -1430,7 +1500,7 @@ fn boolean_stream_loss_clears_state_and_preserves_pending_set_uncertainty() {
             })
             .unwrap();
         pump(&mut connection, &mut plots, |c, _| {
-            c.boolean_signals.len() == 1
+            c.measurements().iter().len() == 1
         });
         sender
             .request(Request::Set {
@@ -1441,7 +1511,7 @@ fn boolean_stream_loss_clears_state_and_preserves_pending_set_uncertainty() {
         pump(&mut connection, &mut plots, |c, _| {
             c.phase() == Phase::Stopped
         });
-        assert!(connection.boolean_signals.is_empty());
+        assert_eq!(connection.measurements().iter().len(), 0);
         assert!(connection.stream_error.is_some());
         let results: Vec<_> = connection
             .journal
@@ -1497,12 +1567,16 @@ fn boolean_queue_overflow_clears_current_state_before_draining_backlog() {
         })
         .unwrap();
     pump(&mut connection, &mut plots, |c, _| {
-        c.boolean_signals.len() == 1
+        c.measurements().iter().len() == 1
     });
     release_tx.send(()).unwrap();
     server.join().unwrap(); // overflow occurred without GUI polling
     connection.update(&mut plots);
-    assert!(connection.boolean_signals.is_empty());
+    assert_eq!(connection.measurements().iter().len(), 0);
+    pump(&mut connection, &mut plots, |c, _| {
+        c.phase() == Phase::Stopped
+    });
+    assert_eq!(connection.measurements().iter().len(), 0);
     assert!(
         connection
             .stream_error
@@ -1510,9 +1584,6 @@ fn boolean_queue_overflow_clears_current_state_before_draining_backlog() {
             .unwrap()
             .contains("EventQueueOverflow")
     );
-    pump(&mut connection, &mut plots, |c, _| {
-        c.phase() == Phase::Stopped
-    });
 }
 
 #[test]
@@ -1532,4 +1603,168 @@ fn boolean_numeric_curve_rejection_keeps_history_and_breaks_the_next_segment() {
     plots.measurement(sample("signal", ScalarValue::Float(21.0), "degC", 4000));
     assert_eq!(plots.series["A"].segments(), vec![0..1, 1..2]);
     assert!(plots.series["A"].error.is_none());
+}
+
+#[test]
+fn current_measurements_follow_acknowledgements_and_share_samples_with_plots() {
+    let keys = ["frequency", "temperature", "enabled"];
+    let (gate_tx, gate_rx) = mpsc::sync_channel(1);
+    let (address, server) = mock(move |mut socket| {
+        hello(&mut socket);
+        assert_eq!(
+            read(&mut socket),
+            json!({"id":2,"op":"subscribe","keys":keys})
+        );
+        assert_eq!(read(&mut socket), json!({"id":3,"op":"ping"}));
+        send(&mut socket, observation("enabled", json!(false), 5000));
+        send(&mut socket, json!({"id":3,"status":"ok"}));
+        gate_rx.recv_timeout(WAIT).unwrap();
+        send(&mut socket, json!({"id":2,"status":"ok","keys":keys}));
+        gate_rx.recv_timeout(WAIT).unwrap();
+        send(
+            &mut socket,
+            json!({"event":"measurement","status":"ok","key":"frequency","value":9007199254740993_i64,"unit":"Hz","completed_at_unix_ms":1234}),
+        );
+        send(
+            &mut socket,
+            json!({"event":"measurement","status":"ok","key":"temperature","value":20.25,"unit":"degC","completed_at_unix_ms":1234}),
+        );
+        send(&mut socket, observation("unsubscribed", json!(false), 1234));
+        send(&mut socket, observation("enabled", json!(true), 1234));
+        for (id, value, unit) in [(4, 21.25, "degC"), (5, 23.0, "mV")] {
+            assert_eq!(read(&mut socket), json!({"id":id,"op":"ping"}));
+            send(
+                &mut socket,
+                json!({"event":"measurement","status":"ok","key":"temperature","value":value,"unit":unit,"completed_at_unix_ms":1234}),
+            );
+            send(&mut socket, json!({"id":id,"status":"ok"}));
+        }
+        until_closed(&mut socket);
+    });
+    let mut connection = Integration::default();
+    let mut plots = PlotState::default();
+    let sender = connection.sender();
+    sender.connect(address).unwrap();
+    pump(&mut connection, &mut plots, |c, _| {
+        c.phase() == Phase::Ready
+    });
+    sender
+        .request(Request::Subscribe {
+            keys: keys.map(str::to_owned).to_vec(),
+        })
+        .unwrap();
+    sender.request(Request::Ping).unwrap();
+    pump(&mut connection, &mut plots, |c, _| has_result(c, 3));
+    assert!(connection.subscriptions.is_empty());
+    assert_eq!(connection.measurements().iter().len(), 0);
+    gate_tx.send(()).unwrap();
+    pump(&mut connection, &mut plots, |c, _| has_result(c, 2));
+    assert_eq!(connection.subscriptions.len(), 3);
+    assert_eq!(connection.measurements().iter().len(), 0);
+
+    gate_tx.send(()).unwrap();
+    pump(&mut connection, &mut plots, |c, _| {
+        c.measurements().get("enabled").is_some()
+    });
+    assert!(plots.series.is_empty());
+    assert_eq!(connection.measurements().iter().len(), 3);
+    for (key, value, unit) in [
+        (
+            "frequency",
+            ScalarValue::Integer(9_007_199_254_740_993),
+            "Hz",
+        ),
+        ("temperature", ScalarValue::Float(20.25), "degC"),
+        ("enabled", ScalarValue::Boolean(true), ""),
+    ] {
+        assert_eq!(current(&connection, key), &sample(key, value, unit, 1234));
+    }
+    assert!(connection.measurements().get("unsubscribed").is_none());
+    assert_eq!(
+        connection.measurements().get("enabled").unwrap().sequence,
+        3
+    );
+
+    for (name, unit) in [("A", "degC"), ("Copy", "degC"), ("Wrong unit", "K")] {
+        sender
+            .plot(PlotCommand::Add {
+                name: name.into(),
+                unit: unit.into(),
+            })
+            .unwrap();
+        sender
+            .plot(PlotCommand::Bind {
+                name: name.into(),
+                key: "temperature".into(),
+            })
+            .unwrap();
+    }
+    sender.request(Request::Ping).unwrap();
+    pump(&mut connection, &mut plots, |c, _| has_result(c, 4));
+    let entry = connection.measurements().get("temperature").unwrap();
+    assert_eq!(entry.sequence, 4);
+    let shared = entry.measurement.clone();
+    for name in ["A", "Copy"] {
+        let series = &plots.series[name];
+        assert_eq!(series.points.len(), 1);
+        assert!(Arc::ptr_eq(
+            &shared,
+            series.points[0].measurement.as_ref().unwrap()
+        ));
+    }
+    assert!(plots.series["Wrong unit"].points.is_empty());
+    assert!(
+        plots.series["Wrong unit"]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unit mismatch")
+    );
+
+    sender.request(Request::Ping).unwrap();
+    pump(&mut connection, &mut plots, |c, _| has_result(c, 5));
+    let entry = connection.measurements().get("temperature").unwrap();
+    assert_eq!(entry.sequence, 5);
+    assert_eq!(
+        *entry.measurement,
+        sample("temperature", ScalarValue::Float(23.0), "mV", 1234)
+    );
+    assert!(Arc::ptr_eq(
+        &shared,
+        plots.series["A"].points[0].measurement.as_ref().unwrap()
+    ));
+    assert_eq!(plots.series["A"].points.len(), 1);
+    let latest = entry.measurement.clone();
+    for command in [
+        PlotCommand::Clear { name: "A".into() },
+        PlotCommand::Remove {
+            name: "Copy".into(),
+        },
+        PlotCommand::Unbind {
+            name: "Wrong unit".into(),
+        },
+        PlotCommand::Bind {
+            name: "A".into(),
+            key: "frequency".into(),
+        },
+        PlotCommand::Point {
+            name: "Manual".into(),
+            time: 0.0,
+            value: 42.0,
+        },
+    ] {
+        sender.plot(command).unwrap();
+    }
+    connection.update(&mut plots);
+    let entry = connection.measurements().get("temperature").unwrap();
+    assert!(Arc::ptr_eq(&latest, &entry.measurement));
+    assert_eq!(entry.sequence, 5);
+    assert_eq!(connection.measurements().iter().len(), 3);
+    assert!(plots.series["A"].points.is_empty());
+    assert!(!plots.series.contains_key("Copy"));
+    assert_eq!(plots.series["A"].key.as_deref(), Some("frequency"));
+    assert!(plots.series["Wrong unit"].key.is_none());
+    assert_eq!(plots.series["Manual"].points[0].xy, [0.0, 42.0]);
+    close(&mut connection, &mut plots);
+    server.join().unwrap();
 }

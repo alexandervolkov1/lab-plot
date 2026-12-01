@@ -316,7 +316,10 @@ impl PlotState {
     }
     /// Returns type/unit mismatch messages; instrument errors are retained per curve.
     pub fn measurement(&mut self, measurement: Measurement) -> Vec<String> {
-        let observation = Arc::new(measurement);
+        self.measurement_shared(&Arc::new(measurement))
+    }
+
+    pub(crate) fn measurement_shared(&mut self, observation: &Arc<Measurement>) -> Vec<String> {
         let mut errors = Vec::new();
         for (name, series) in &mut self.series {
             if series.key.as_deref() != Some(&observation.key) {
