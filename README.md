@@ -78,7 +78,8 @@ GUI продолжает работать во время исполнения, 
 
 Параметры серверных компонентов можно менять одним запросом:
 `(lab/parameter-set! "loop" "setpoint" 35.0)` или
-`(lab/parameter-set! "smooth" "tau" 5.0)`. PID в Auto сначала переводится в Shadow.
+`(lab/parameter-set! "smooth" "tau" 5.0)`. В lab-server v0.2.0 уставку и
+коэффициенты PID можно менять в Auto с сохранением владения выходом.
 Для графика уставки используйте обычные plot/bind! и lab/subscribe! с ключом
 `processing/loop/setpoint` и единицей входа. Подробности и примеры —
 [в API компонентов из Steel](docs/processing.md).

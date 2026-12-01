@@ -35,8 +35,22 @@ their JSON types; unsupported values are rejected locally. The server validates 
 parameter name, type, range and cross-parameter constraints atomically. A server
 validation error leaves the configuration and revision unchanged. Success increments the
 revision once and preserves all other fields and subscriptions. A running EMA keeps
-its state when tau changes. PID retuning requires leaving Auto first; no operation
-implicitly enables Auto or writes physical output.
+its state when tau changes.
+
+Starting with lab-server v0.2.0, `lab/component-types` includes `update_policy` on
+each parameter descriptor. PID parameters `setpoint`, `kp`, `ki` and `kd` are
+`live` and can be changed in Auto. The server preserves Auto, the binding,
+the output owner and its authority generation. The next calculation uses the new
+parameters. Changing a `requires_manual` parameter, inputs or `max_age_ms` in Auto
+fails with `stop_before_configure`.
+
+The [Arduino PID panel](../scripts/arduino-pid-control.scm) reads the current
+component type's descriptors when refreshing in Auto and enables only fields
+explicitly marked `live`. An absent or unrecognized policy leaves the field
+disabled in Auto. The panel disables manual power while the output has an owner.
+Each parameter edit sends one `lab/parameter-set!` command. Success refreshes the
+display from the server. An error leaves editing locked until the operator uses
+**Refresh from server**.
 
 ```scheme
 (lab/parameter-set! "loop" "setpoint" 35.0)
@@ -125,7 +139,8 @@ if retaining the connection is desired; then use `lab/component-delete!` with th
 revision. Cascade also stops/removes dependent controllers. Reconnection does not restart
 controllers and does not replay earlier measurements.
 
-Validation uses memory-backed I/O and loopback TCP/WS; no serial port is opened.
+Validation uses memory-backed I/O and a virtual thermal plant over loopback
+TCP/WS, with no serial ports.
 Run the main suite with `RUST_TEST_THREADS=2` to limit concurrent Steel startup:
 
 ```powershell
@@ -143,7 +158,11 @@ cargo test --release --manifest-path tests/server_contract/Cargo.toml
 
 The contract covers Arduino protocol parsing through EMA and PID into PlotState,
 including a parameter_set update of the setpoint, its unit and timestamp. It also
-covers Managed output authority, Manual/Auto and shutdown over TCP and WS. The main
-suite checks one-request Steel parameter updates (Integer/Float/Boolean/Choice),
-server errors and hidden/reopened REPL state. One existing smoke test needs an
-external server and stays ignored by default.
+covers Managed output authority, Manual/Auto and shutdown over TCP and WS.
+With lab-server v0.2.0, the PID panel contract runs the bundled Steel script
+against a virtual thermal plant over TCP and WS. It checks all four live edits
+in Auto, the new setpoint observation, unchanged output authority, manual
+power blocking and server validation errors. The main suite checks one-request
+Steel parameter updates (Integer/Float/Boolean/Choice), server errors and
+hidden/reopened REPL state. One existing smoke test needs an external server
+and stays ignored by default.

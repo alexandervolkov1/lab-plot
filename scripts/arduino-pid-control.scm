@@ -7,6 +7,7 @@
 (define server "127.0.0.1:7240")
 (define panel "furnace")
 (define pid "loop")
+(define pid-parameters '("setpoint" "kp" "ki" "kd"))
 
 (define heater "furnace1/heater_temperature")
 (define sample "furnace1/sample_temperature")
@@ -74,6 +75,25 @@
     (if instance
         instance
         (error "PID loop not found"))))
+
+(define (parameter-schema type-id)
+  (let ((descriptor
+         (find-record
+          (lambda (item) (equal? (field item "type_id") type-id))
+          (lab/component-types))))
+    (if descriptor (field descriptor "parameters") '())))
+
+(define (live-parameter? schema name)
+  (let* ((parameter
+          (find-record
+           (lambda (item) (equal? (field item "name") name))
+           schema))
+         (policy
+          (and parameter
+               (find-record
+                (lambda (entry) (equal? (car entry) "update_policy"))
+                parameter))))
+    (and policy (equal? (cadr policy) "live"))))
 
 (define (power-output)
   (let ((item
@@ -181,18 +201,12 @@
 (define (value! control value)
   (ui/set-value! panel control value))
 
-(define (enable-pid! enabled)
-  (for-each
-   (lambda (control)
-     (enable! control enabled))
-   '("setpoint" "kp" "ki" "kd")))
-
 ;; Disable editing until server state has been confirmed.
 (define (lock-controls!)
   (enable! "auto" #f)
   (enable! "power" #f)
   (enable! "shadow" #f)
-  (enable-pid! #f)
+  (for-each (lambda (name) (enable! name #f)) pid-parameters)
   (message! "Refresh required"))
 
 ;; ============================================================
@@ -212,13 +226,16 @@
          (unknown (field authority "outcome_unknown"))
          (auto (equal? state "auto"))
          (manual (null? owner))
+         (schema (if auto
+                     (parameter-schema (field configuration "type_id"))
+                     '()))
          (actual-power (lab/get power)))
 
     (value! "auto" auto)
-    (value! "setpoint" (field parameters "setpoint"))
-    (value! "kp" (field parameters "kp"))
-    (value! "ki" (field parameters "ki"))
-    (value! "kd" (field parameters "kd"))
+    (for-each
+     (lambda (name)
+       (value! name (field parameters name)))
+     pid-parameters)
 
     (if (number? actual-power)
         (value! "power" actual-power)
@@ -228,7 +245,10 @@
              (and manual (not auto)
                   (number? actual-power)))
 
-    (enable-pid! (and manual (not auto)))
+    (for-each
+     (lambda (name)
+       (enable! name (or (not auto) (live-parameter? schema name))))
+     pid-parameters)
 
     ;; Auto can always be released.
     ;; Entering Auto requires Shadow and known output state.
@@ -274,7 +294,6 @@
 
 (define (pid-parameter! parameter value)
   (lock-controls!)
-  (manual-required!)
   (lab/parameter-set! pid parameter value)
   (refresh!))
 

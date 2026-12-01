@@ -240,3 +240,6 @@ mod tests {
 
 #[cfg(test)]
 mod processing;
+
+#[cfg(test)]
+mod pid_panel;
