@@ -64,6 +64,7 @@ impl LabPlot {
         let processed = self.connection.update(&mut self.plots);
         if let Some(completion) = self.repl.take_callback_completion() {
             self.connection.controls.complete(completion);
+            self.repl.callback_applied();
         }
         // eframe can run just App::logic for a hidden root viewport.
         if self.repl.handle_close_request(ctx) {

@@ -41,6 +41,12 @@ Repeated `--preload-script` flags run files once in argument order in that same 
 
 REPL results omit void values and render nested proper lists with indentation. Simple lists stay inline within 80 columns, and scalars keep their normal spelling. Unsupported values or lists beyond the 64-level formatter limit use Steel's own rendering. This affects display only. The selectable transcript retains 200 entries capped at 16 KiB each, truncating at a UTF-8 boundary with an ellipsis. [Startup and editor usage](README.md) · [REPL](src/repl.rs) · [Result formatting](src/repl/results.rs)
 
+### Cooperative scenarios
+
+The Steel worker owns one scenario lifecycle and runs its slices serially with preloads, REPL evaluations, editor runs and callbacks. The GUI retains one interactive admission slot until it receives that request's response. The worker alternates between due scenario work and admitted interactive requests when both are ready. It sleeps on the request channel until the next monotonic timer or request. Scenario state and interactive admission are independent, and scenario slices do not emit interactive completions. With an active scenario, the worker waits for the GUI to apply an automatically committed callback value before admitting a slice that could write a newer widget value.
+
+A fixed Scheme dispatcher installs a fresh exit continuation for each slice. Worker-thread GC roots retain the scheduled thunk, one parked continuation and the dispatchers. Before resume the worker takes the parked registration by scenario and suspension ID, then invokes its continuation through Scheme. Slice exit releases the exit root, and cancellation or worker shutdown drops any parked registration. [Public API and limitations](docs/scenarios.md) · [Worker](src/repl/worker.rs) · [Runtime](src/repl/scenario.rs)
+
 ## Programmable controls
 
 The Steel worker owns panel definitions and a thread-local registry of callback roots. It validates each change, enqueues the Rust command through the existing bounded bridge, then commits the worker model. The GUI applies accepted commands in FIFO order to its display model. Closing the Controls viewport hides it and keeps session state.

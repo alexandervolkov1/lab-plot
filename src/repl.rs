@@ -1,13 +1,14 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender, SyncSender},
+};
 use std::thread;
 
 use eframe::egui;
-use lab_plot::{
-    control_panels::{CallbackArgs, CallbackCompletion, CallbackId},
-    steel_callbacks::SteelCallbacks,
-};
+use lab_plot::control_panels::{CallbackArgs, CallbackCompletion, CallbackId};
 use steel::SteelVal;
 use steel::steel_vm::engine::Engine;
 
@@ -15,6 +16,8 @@ mod files;
 mod highlight;
 mod indent;
 mod results;
+mod scenario;
+mod worker;
 
 use files::{SaveError, ScriptFile};
 
@@ -108,6 +111,7 @@ struct EvalResponse {
     finished: bool,
     preload_failed: bool,
     callback: Option<CallbackCompletion>,
+    callback_applied: Option<Sender<()>>,
 }
 
 fn evaluate(engine: &mut Engine, source: String, path: Option<PathBuf>) -> Result<String, String> {
@@ -150,10 +154,12 @@ pub struct Repl {
     close_allowed: bool,
     reset_script_cursor: bool,
     busy: bool,
+    scenario_running: Arc<AtomicBool>,
     request_tx: SyncSender<EvalRequest>,
     response_rx: Receiver<EvalResponse>,
     active_callback: Option<CallbackId>,
     callback_completion: Option<CallbackCompletion>,
+    callback_applied: Option<Sender<()>>,
     command_history: CommandHistory,
 }
 
@@ -166,80 +172,16 @@ impl Repl {
         let (request_tx, request_rx) = mpsc::sync_channel::<EvalRequest>(1);
         let (response_tx, response_rx) = mpsc::channel::<EvalResponse>();
 
+        let scenario_running = Arc::new(AtomicBool::new(false));
+        let activity = scenario_running.clone();
         thread::spawn(move || {
-            let mut engine = Engine::new();
-            let callbacks = SteelCallbacks::new(&mut engine);
-            configure(&mut engine);
-            for (index, path) in preload_scripts.iter().enumerate() {
-                let result = (|| {
-                    // Resolve paths and read files on the same worker as evaluation.
-                    let path = path.canonicalize().map_err(|e| format!("Error: {e}"))?;
-                    let source =
-                        std::fs::read_to_string(&path).map_err(|e| format!("Error: {e}"))?;
-                    evaluate(&mut engine, source, Some(path))
-                })();
-                let failed = result.is_err();
-                let output = format!(
-                    "Preload script: {}\n{}",
-                    path.display(),
-                    result.unwrap_or_else(|e| e)
-                );
-                if response_tx
-                    .send(EvalResponse {
-                        output,
-                        finished: failed || index + 1 == preload_scripts.len(),
-                        preload_failed: failed,
-                        callback: None,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                if failed {
-                    break;
-                }
-            }
-            while let Ok(request) = request_rx.recv() {
-                let (output, callback) = match request {
-                    EvalRequest::Source { source, path } => (
-                        evaluate(&mut engine, source, path).unwrap_or_else(|e| e),
-                        None,
-                    ),
-                    EvalRequest::Invoke { callback_id, args } => {
-                        let (feedback, value) =
-                            match callbacks.invoke(&mut engine, callback_id, args) {
-                                Ok((SteelVal::Void, value)) => (Ok("ok".into()), value),
-                                Ok((result, value)) => {
-                                    (Ok(bounded_text(&results::format(&result))), value)
-                                }
-                                Err(error) => {
-                                    let error = error.strip_prefix("Error: ").unwrap_or(&error);
-                                    (Err(bounded_text(&format!("Error: {error}"))), None)
-                                }
-                            };
-                        let output = feedback.as_ref().unwrap_or_else(|e| e).clone();
-                        (
-                            output,
-                            Some(CallbackCompletion {
-                                id: callback_id,
-                                feedback,
-                                value,
-                            }),
-                        )
-                    }
-                };
-                if response_tx
-                    .send(EvalResponse {
-                        output,
-                        finished: true,
-                        preload_failed: false,
-                        callback,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            worker::run(
+                preload_scripts,
+                configure,
+                request_rx,
+                response_tx,
+                &activity,
+            );
         });
 
         Self {
@@ -257,10 +199,12 @@ impl Repl {
             close_allowed: false,
             reset_script_cursor: false,
             busy,
+            scenario_running,
             request_tx,
             response_rx,
             active_callback: None,
             callback_completion: None,
+            callback_applied: None,
             command_history: CommandHistory::default(),
         }
     }
@@ -279,6 +223,7 @@ impl Repl {
                     if let Some(callback) = result.callback {
                         self.active_callback = None;
                         self.callback_completion = Some(callback);
+                        self.callback_applied = result.callback_applied;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -310,12 +255,19 @@ impl Repl {
         self.history.push_back(bounded_text(entry));
     }
 
+    /// Whether an interactive request occupies the GUI admission slot.
     pub fn is_busy(&self) -> bool {
         self.busy
     }
 
     pub fn take_callback_completion(&mut self) -> Option<CallbackCompletion> {
         self.callback_completion.take()
+    }
+
+    pub fn callback_applied(&mut self) {
+        if let Some(applied) = self.callback_applied.take() {
+            let _ = applied.send(());
+        }
     }
 
     pub fn invoke(&mut self, id: CallbackId, args: CallbackArgs) -> bool {
@@ -786,7 +738,7 @@ impl Repl {
             if clicked || submit {
                 self.execute_input();
             }
-            if self.busy {
+            if self.busy || self.scenario_running.load(Ordering::Relaxed) {
                 ui.spinner();
             }
         });
@@ -1710,6 +1662,7 @@ mod tests {
                 finished: true,
                 preload_failed: false,
                 callback: None,
+                callback_applied: None,
             })
             .unwrap();
             repl.poll();
