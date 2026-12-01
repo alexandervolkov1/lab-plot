@@ -8,7 +8,10 @@ use std::sync::{
 use std::thread;
 
 use eframe::egui;
-use lab_plot::control_panels::{CallbackArgs, CallbackCompletion, CallbackId};
+use lab_plot::{
+    control_panels::{CallbackArgs, CallbackCompletion, CallbackId},
+    integration::ControlSender,
+};
 use steel::SteelVal;
 use steel::steel_vm::engine::Engine;
 
@@ -155,7 +158,8 @@ pub struct Repl {
     reset_script_cursor: bool,
     busy: bool,
     scenario_running: Arc<AtomicBool>,
-    request_tx: SyncSender<EvalRequest>,
+    request_tx: Option<SyncSender<EvalRequest>>,
+    wake: SyncSender<()>,
     response_rx: Receiver<EvalResponse>,
     active_callback: Option<CallbackId>,
     callback_completion: Option<CallbackCompletion>,
@@ -164,13 +168,26 @@ pub struct Repl {
 }
 
 impl Repl {
+    #[cfg(test)]
     pub fn new(
         preload_scripts: Vec<PathBuf>,
         configure: impl FnOnce(&mut Engine) + Send + 'static,
     ) -> Self {
+        Self::with_measurements(preload_scripts, None, configure)
+    }
+
+    pub fn with_measurements(
+        preload_scripts: Vec<PathBuf>,
+        measurements: Option<ControlSender>,
+        configure: impl FnOnce(&mut Engine) + Send + 'static,
+    ) -> Self {
         let busy = !preload_scripts.is_empty();
         let (request_tx, request_rx) = mpsc::sync_channel::<EvalRequest>(1);
+        let (wake, notifications) = mpsc::sync_channel(1);
         let (response_tx, response_rx) = mpsc::channel::<EvalResponse>();
+        if let Some(sender) = &measurements {
+            sender.set_measurement_wake(wake.clone());
+        }
 
         let scenario_running = Arc::new(AtomicBool::new(false));
         let activity = scenario_running.clone();
@@ -179,7 +196,9 @@ impl Repl {
                 preload_scripts,
                 configure,
                 request_rx,
+                notifications,
                 response_tx,
+                measurements,
                 &activity,
             );
         });
@@ -200,7 +219,8 @@ impl Repl {
             reset_script_cursor: false,
             busy,
             scenario_running,
-            request_tx,
+            request_tx: Some(request_tx),
+            wake,
             response_rx,
             active_callback: None,
             callback_completion: None,
@@ -270,6 +290,12 @@ impl Repl {
         }
     }
 
+    pub fn begin_close(&mut self) {
+        // Disconnect interactive admission before waking the sleeping worker.
+        drop(self.request_tx.take());
+        let _ = self.wake.try_send(());
+    }
+
     pub fn invoke(&mut self, id: CallbackId, args: CallbackArgs) -> bool {
         if self.busy {
             return false;
@@ -304,7 +330,10 @@ impl Repl {
         if self.busy {
             return false;
         }
-        if let Err(error) = self.request_tx.try_send(request) {
+        let Some(sender) = &self.request_tx else {
+            return false;
+        };
+        if let Err(error) = sender.try_send(request) {
             let message = match error {
                 mpsc::TrySendError::Full(_) => "Steel Engine busy",
                 mpsc::TrySendError::Disconnected(_) => "Steel Engine unavailable",
@@ -314,6 +343,7 @@ impl Repl {
             self.scroll_history_to_end = true;
             return false;
         }
+        let _ = self.wake.try_send(());
         self.record_history(entry);
         self.busy = true;
         true
@@ -743,6 +773,12 @@ impl Repl {
             }
         });
         ui.weak("Ctrl+Enter · Ctrl+PageUp/PageDown");
+    }
+}
+
+impl Drop for Repl {
+    fn drop(&mut self) {
+        self.begin_close();
     }
 }
 
@@ -2238,7 +2274,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
         let mut repl = Repl::new(Vec::new(), |_| {});
-        repl.request_tx = tx;
+        repl.request_tx = Some(tx);
         repl.input = "(+ 1 2)".into();
         repl.execute_input();
         assert_eq!(repl.input, "(+ 1 2)");

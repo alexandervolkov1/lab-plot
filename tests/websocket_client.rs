@@ -856,7 +856,7 @@ fn steel_ws_tcp_switch_keeps_history_gaps_and_ack_measurement_order() {
         });
         assert_eq!(plots.series["A"].segments().len(), iteration + 1);
         for (index, (key, name)) in [("a", "A"), ("b", "B")].into_iter().enumerate() {
-            let entry = integration.measurements().get(key).unwrap();
+            let entry = integration.measurements().get(key).unwrap().clone();
             let plotted = plots.series[name]
                 .points
                 .back()

@@ -1,7 +1,7 @@
 # Steel scenarios
 
 The client runs one cooperative scenario on the same Steel Engine and worker
-as the REPL, editor and Controls callbacks. A timer releases the Engine.
+as the REPL, editor and Controls callbacks. Timer and measurement waits release the Engine.
 The next slice resumes from the suspension point with its local variables
 and unfinished expressions intact. Definitions and mutable globals are
 shared with interactive code. In Steel 0.8.3, a global referenced by an already
@@ -14,6 +14,7 @@ when defining a global that must change across slices.
 | --- | --- |
 | `(scenario/start! procedure)` | Schedules a call with zero arguments and returns a new integer ID. A second active scenario raises an error. |
 | `(scenario/sleep! milliseconds)` | Suspends the running scenario and returns Void on resume. The duration is a nonnegative exact integer in the Rust `u64` range, and the monotonic deadline must be representable. Zero yields to the scheduler. |
+| `(scenario/wait-until! key predicate max-age-ms timeout-ms)` | Waits for the latest accepted measurement of a confirmed subscription to satisfy a one-argument predicate. Returns its original Integer, Float or Boolean. |
 | `(scenario/status)` | Returns the current scenario status as an association list. |
 | `(scenario/cancel!)` | Returns `#true` if it cancelled a Scheduled or Waiting scenario and `#false` otherwise. |
 
@@ -30,12 +31,13 @@ The status fields use string keys. Missing fields are represented by `()`.
 | --- | --- |
 | `id` | Integer scenario ID |
 | `state` | `"idle"`, `"scheduled"`, `"running"`, `"waiting"`, `"completed"`, `"failed"` or `"cancelled"` |
-| `wait_kind` | `"timer"` while Waiting |
+| `wait_kind` | `"timer"` or `"measurement"` while Waiting |
+| `wait_key` | Signal key during a measurement wait |
 | `result` | Bounded textual rendering of the value on completion |
 | `error` | Bounded Steel error text on failure |
 
 Scheduled enters Running when dispatched. Running can wait, complete or fail.
-Waiting returns to Running once its timer is due and the worker is available.
+Waiting returns to Running when a result or error is ready and the worker is available.
 Scheduled and Waiting can transition to Cancelled. Any terminal state allows a
 new start. The most recent terminal state and its text, capped at 16 KiB, remain
 visible until a new start. Automatic slices leave REPL and callback responses
@@ -68,7 +70,7 @@ worker alternates between them. The timer guarantees a minimum delay.
 The length of a running slice or interactive evaluation can postpone resume.
 Shutdown wakes the worker when it is waiting for requests or a timer.
 
-Calling `scenario/sleep!` outside a scenario is an error. An uncaught scenario
+Calling either wait function outside a scenario is an error. An uncaught scenario
 error produces Failed and releases the active computation. A REPL or callback
 error while a scenario is Waiting applies to that interactive request.
 Synchronous `lab/*` operations occupy the Engine until they return. Uncertain
@@ -95,7 +97,84 @@ consumes each of its own continuations once.
 
 ## Measurement waits
 
-This stage provides timer waits. Measurement-driven waits will require a
-separate contract for freshness, read errors, timeouts and stream invalidation.
-Measurement intake, plot updates and network I/O continue on their existing
-Rust paths.
+```scheme
+(scenario/wait-until! "furnace1/sample_temperature"
+  (lambda (temperature) (>= temperature 22.0))
+  5000
+  120000)
+```
+
+The key must be a nonempty string in the acknowledged subscription set at
+registration. Pending subscriptions are unavailable. The wait reads the
+latest accepted observation through the Rust bridge and issues zero network
+requests. It checks an already available fresh observation and otherwise
+waits for new state. It checks each selected sequence once per wait, even if
+two values or their server timestamps are equal. Bursts can replace intermediate
+observations, including transient threshold crossings and read errors.
+
+`max-age-ms` must be a positive exact integer. The age is measured with
+`Instant` from acceptance by `MeasurementStore`, excluding network transfer
+and queue delay. It provides no guarantee of physical freshness. The original
+server completion timestamp is preserved. Absence and stale data leave a
+positive wait pending. A fresh read error becomes a wait error. Each predicate
+and the eventual resumption recheck freshness and the current sequence before
+using a true result. If observations arrive faster than the predicate and
+resumption can finish, the wait can remain pending until timeout.
+
+`timeout-ms` is a nonnegative exact integer. Both durations must fit `u64`
+milliseconds. The deadline must fit Rust's monotonic clock. A positive timeout
+starts at registration and includes time spent executing the predicate or
+other Steel work. A zero timeout allows one check of a datum that is already
+fresh at registration and still current when used. It returns an error if
+that check cannot satisfy the wait.
+
+The predicate must return a Boolean. Keep it short and free of side effects.
+Predicates run serially on the shared Engine, so a long or blocking predicate
+delays other Steel work. Nested waits and scenario starts from a predicate
+raise an error. A false result leaves a positive wait pending. A predicate
+error, non-Boolean result, read error, invalidated stream or timeout raises
+a Scheme exception at the call site. A handler can catch it. An uncaught
+exception marks the scenario Failed.
+
+A wait binds to the connection and the period of the confirmed subscription.
+Removal, including removal and re-addition between checks, ends that period.
+Disconnect, reconnect, stream loss, stream closure and queue overflow
+invalidate the wait. Timer waits remain connection independent. Cancellation
+leaves subscriptions intact. Measurement processing, plot updates and network
+I/O continue on the Rust side. The worker reads current state after coalesced
+notifications, so reaction is limited by the intake tick and Engine
+availability. Use server and hardware protection for emergency responses.
+
+### Virtual furnace demo
+
+Start lab-server v0.2.0 with `examples/virtual-plant.toml`, which uses
+`furnace1`, the thermal plant model and a bound PID named `loop`. Use a
+loopback TCP or WebSocket connection. From the REPL, wait for a fresh PID
+proposal, read the component revision and explicitly enter Auto on the
+virtual server.
+
+```scheme
+(lab/connect! "127.0.0.1:7240")
+;; After Ready, confirm lab/get on "processing/loop/output" returns a value.
+(define (demo-field record key) (cadr (assoc key record)))
+(lab/controller-state! "loop" "auto" (demo-field (lab/components) "revision"))
+```
+
+Load [scenario-thermal-demo.scm](../scripts/scenario-thermal-demo.scm) with
+the editor or `--preload-script`. Loading creates the bound curve and the
+Controls panel. **Start** subscribes to sample temperature and schedules the
+experiment. It sets `35 °C`, waits up to two minutes for `22 °C`, holds for
+five seconds and sets `25 °C`. **Status** shows progress and the caught
+wait error or measured result. **Cancel** drops the pending wait and
+preserves the last acknowledged configuration. Auto activation remains a
+separate operator command.
+
+The opt-in integration test starts its own virtual-only lab-server processes
+on ephemeral ports and drives a minimized headless application over TCP and
+WebSocket.
+
+```powershell
+$env:RUST_TEST_THREADS = '2'
+$env:LAB_PLOT_VIRTUAL_SERVER_EXE = (Resolve-Path ../lab-server/target/debug/lab-server.exe).Path
+cargo test --locked --bin lab-plot thermal_measurement_wait_retunes_auto_over_tcp_and_websocket -- --ignored
+```

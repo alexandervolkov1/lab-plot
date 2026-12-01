@@ -125,7 +125,8 @@ fn record(values: impl IntoIterator<Item = (&'static str, SteelVal)>) -> SteelVa
             .map(|(key, value)| list([string(key), value])),
     )
 }
-fn scalar(value: ScalarValue) -> SteelVal {
+/// Preserve the protocol scalar type, including signed integers outside the machine range.
+pub fn scalar(value: ScalarValue) -> SteelVal {
     match value {
         ScalarValue::Integer(v) => match isize::try_from(v) {
             Ok(v) => SteelVal::IntV(v),

@@ -1,13 +1,14 @@
-//! GUI-owned client and bounded control bridge. Measurements never enter Steel.
+//! GUI-owned client and bounded control bridge.
 use crate::{
     control_panels::{ControlPanels, PanelCommand},
-    measurements::MeasurementStore,
+    measurements::{CurrentMeasurement, MeasurementStore},
     plots::{PlotCommand, PlotPane, PlotState},
     tcp_client::*,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
+    ops::Deref,
     sync::{Arc, Mutex, MutexGuard, mpsc},
     time::Duration,
 };
@@ -48,6 +49,39 @@ struct Bridge {
     connection: u64,
     wait_timeout: Duration,
     waiting: BTreeMap<(u64, u64), Awaiting>,
+    measurements: MeasurementStore,
+    periods: BTreeMap<String, u64>,
+    stream_error: Option<String>,
+    measurement_wake: Option<mpsc::SyncSender<()>>,
+}
+
+impl Bridge {
+    fn notify_measurements(&self) {
+        if let Some(wake) = &self.measurement_wake {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptionPeriod {
+    connection: u64,
+    added_by: u64,
+}
+
+pub struct MeasurementSnapshot {
+    pub period: SubscriptionPeriod,
+    pub current: Option<CurrentMeasurement>,
+}
+
+struct MeasurementView<'a>(MutexGuard<'a, Bridge>);
+
+impl Deref for MeasurementView<'_> {
+    type Target = MeasurementStore;
+
+    fn deref(&self) -> &MeasurementStore {
+        &self.0.measurements
+    }
 }
 struct Awaiting {
     reply: mpsc::SyncSender<Result<ResponseData, String>>,
@@ -67,6 +101,47 @@ pub struct ControlSender {
     shared: Arc<Mutex<Bridge>>,
 }
 impl ControlSender {
+    /// The single Steel worker receives a coalesced wake after GUI publication.
+    pub fn set_measurement_wake(&self, wake: mpsc::SyncSender<()>) {
+        lock(&self.shared).measurement_wake = Some(wake);
+    }
+
+    /// Observe one key and its subscription identity under the publication lock.
+    pub fn measurement_snapshot(
+        &self,
+        key: &str,
+        expected: Option<SubscriptionPeriod>,
+    ) -> Result<MeasurementSnapshot, String> {
+        let bridge = lock(&self.shared);
+        if expected.is_some_and(|period| period.connection != bridge.connection) {
+            return Err("connection changed".into());
+        }
+        if let Some(error) = &bridge.stream_error {
+            return Err(format!("measurement stream invalidated ({error})"));
+        }
+        match bridge.sender.as_ref().map(ClientSender::state) {
+            Some(ClientState::Ready) if !bridge.closing && bridge.phase == Phase::Ready => (),
+            Some(ClientState::Stopped(reason)) => {
+                return Err(format!("connection stopped ({reason:?})"));
+            }
+            _ => return Err("connection is not Ready".into()),
+        }
+        let period = bridge.periods.get(key).map(|id| SubscriptionPeriod {
+            connection: bridge.connection,
+            added_by: *id,
+        });
+        if let Some(expected) = expected
+            && period != Some(expected)
+        {
+            return Err("subscription period ended".into());
+        }
+        let period = period.ok_or("key has no confirmed subscription")?;
+        Ok(MeasurementSnapshot {
+            period,
+            current: bridge.measurements.get(key).cloned(),
+        })
+    }
+
     pub(crate) fn control_panel(&self, command: PanelCommand) -> Result<(), String> {
         let mut bridge = lock(&self.shared);
         Self::capacity(&bridge)?;
@@ -115,6 +190,7 @@ impl ControlSender {
         bridge.commands.push_back(Control::Disconnect);
         bridge.phase = Phase::Stopping;
         bridge.sender = None;
+        bridge.notify_measurements();
         Ok(true)
     }
     pub fn status(&self) -> Phase {
@@ -217,7 +293,6 @@ pub struct Integration {
     pub reason: Option<String>,
     pub stream_error: Option<String>,
     pub subscriptions: BTreeSet<String>,
-    measurements: MeasurementStore,
     pub journal: VecDeque<JournalEntry>,
     pub evicted: u64,
 }
@@ -242,6 +317,10 @@ impl Integration {
                     .saturating_mul(2)
                     .saturating_add(Duration::from_secs(5)),
                 waiting: BTreeMap::new(),
+                measurements: MeasurementStore::default(),
+                periods: BTreeMap::new(),
+                stream_error: None,
+                measurement_wake: None,
             })),
             client: None,
             options,
@@ -250,7 +329,6 @@ impl Integration {
             reason: None,
             stream_error: None,
             subscriptions: BTreeSet::new(),
-            measurements: MeasurementStore::default(),
             journal: VecDeque::new(),
             evicted: 0,
         }
@@ -263,8 +341,9 @@ impl Integration {
     pub fn phase(&self) -> Phase {
         self.sender().status()
     }
-    pub fn measurements(&self) -> &MeasurementStore {
-        &self.measurements
+    /// Short-lived read access. Release this view before calling the bridge again.
+    pub fn measurements(&self) -> impl Deref<Target = MeasurementStore> + '_ {
+        MeasurementView(lock(&self.shared))
     }
     fn record(&mut self, result: JournalResult) {
         if self.journal.len() == JOURNAL_CAPACITY {
@@ -280,8 +359,8 @@ impl Integration {
     /// Prevent new commands, then let GUI updates drain final results and reap
     /// the worker. Called only after the existing unsaved-script close decision.
     pub fn begin_close(&mut self) {
-        self.measurements.clear();
         let mut bridge = lock(&self.shared);
+        bridge.measurements.clear();
         bridge.closing = true;
         bridge.commands.clear();
         bridge.sender = None;
@@ -291,6 +370,7 @@ impl Integration {
         } else {
             bridge.phase = Phase::Stopped;
         }
+        bridge.notify_measurements();
     }
     pub fn is_closed(&self) -> bool {
         self.client.is_none() && lock(&self.shared).closing
@@ -299,7 +379,7 @@ impl Integration {
     fn mark_stopping(&mut self, bridge: &mut Bridge, plots: &mut PlotState) {
         bridge.phase = Phase::Stopping;
         bridge.sender = None;
-        self.measurements.clear();
+        bridge.measurements.clear();
         plots.break_bound();
     }
 
@@ -318,6 +398,8 @@ impl Integration {
     pub fn update(&mut self, plots: &mut PlotState) -> usize {
         let shared = self.shared.clone();
         let mut bridge = lock(&shared);
+        let previous_phase = bridge.phase;
+        let mut measurements_changed = false;
         // Inspect out-of-band state before processing a backlog. A stopped
         // or overflowing worker must not leave current observations available.
         match self.client.as_ref().map(Client::state) {
@@ -330,7 +412,7 @@ impl Integration {
             _ => {}
         }
         if bridge.phase != Phase::Ready || self.stream_error.is_some() {
-            self.measurements.clear();
+            bridge.measurements.clear();
         }
         while let Some(command) = bridge.commands.pop_front() {
             match command {
@@ -340,7 +422,7 @@ impl Integration {
                 Control::Plot(command) => {
                     let known_boolean = match &command {
                         PlotCommand::Bind { name, key }
-                            if self.measurements.get(key).is_some_and(|entry| {
+                            if bridge.measurements.get(key).is_some_and(|entry| {
                                 matches!(
                                     entry.measurement.reading,
                                     Reading::Value {
@@ -368,7 +450,8 @@ impl Integration {
                     self.reason = None;
                     self.stream_error = None;
                     self.subscriptions.clear();
-                    self.measurements.clear();
+                    bridge.measurements.clear();
+                    bridge.periods.clear();
                     self.terminal_received = false;
                     plots.break_bound();
                     match Client::start_endpoint(address, self.options.clone()) {
@@ -421,7 +504,7 @@ impl Integration {
                         continue;
                     }
                     let observation = Arc::new(measurement);
-                    if let Err(error) = self
+                    if let Err(error) = bridge
                         .measurements
                         .accept(self.connection, Arc::clone(&observation))
                     {
@@ -433,6 +516,7 @@ impl Integration {
                         }
                         continue;
                     }
+                    measurements_changed = true;
                     if let Reading::Error(error) = &observation.reading {
                         self.record(JournalResult::Message(format!(
                             "{} at {}: {error}",
@@ -451,8 +535,13 @@ impl Integration {
                         let next: BTreeSet<_> = keys.iter().cloned().collect();
                         for removed in self.subscriptions.difference(&next) {
                             plots.break_key(removed);
-                            self.measurements.remove(removed);
+                            bridge.measurements.remove(removed);
+                            bridge.periods.remove(removed);
                         }
+                        for added in next.difference(&self.subscriptions) {
+                            bridge.periods.insert(added.clone(), response.id);
+                        }
+                        measurements_changed |= next != self.subscriptions;
                         self.subscriptions = next;
                     }
                     self.record(JournalResult::Response(response));
@@ -472,7 +561,7 @@ impl Integration {
                         "observation_data_lost" | "observation_stream_closed"
                     ) {
                         self.stream_error = Some(error.error.clone());
-                        self.measurements.clear();
+                        bridge.measurements.clear();
                         plots.break_bound();
                     }
                     self.record(JournalResult::ServerError(error));
@@ -487,7 +576,8 @@ impl Integration {
                     self.record(JournalResult::Message(format!("Stopped: {reason:?}")));
                     self.terminal_received = true;
                     self.subscriptions.clear();
-                    self.measurements.clear();
+                    bridge.measurements.clear();
+                    bridge.periods.clear();
                     plots.break_bound();
                 }
             }
@@ -498,6 +588,13 @@ impl Integration {
             bridge.sender = None;
             bridge.phase = Phase::Stopped;
         }
+        if bridge.stream_error != self.stream_error {
+            bridge.stream_error.clone_from(&self.stream_error);
+            measurements_changed = true;
+        }
+        if measurements_changed || bridge.phase != previous_phase {
+            bridge.notify_measurements();
+        }
         count
     }
 }
@@ -507,6 +604,7 @@ impl Drop for Integration {
         let mut bridge = lock(&self.shared);
         bridge.closing = true;
         bridge.sender = None;
+        bridge.notify_measurements();
         for (_, waiter) in std::mem::take(&mut bridge.waiting) {
             let _ = waiter
                 .reply

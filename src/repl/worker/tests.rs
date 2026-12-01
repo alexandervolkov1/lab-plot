@@ -14,6 +14,8 @@ use steel::steel_vm::register_fn::RegisterFn;
 
 use super::{super::Repl, *};
 
+mod virtual_plant;
+
 const WAIT: Duration = Duration::from_secs(20);
 
 fn finish(repl: &mut Repl) {
@@ -129,40 +131,77 @@ fn ready_timer_and_queued_work_alternate_at_slice_boundaries() {
         .unwrap();
     scenario.evaluation_finished(true);
     let (send, receive) = mpsc::sync_channel(1);
+    let (_wake, notifications) = mpsc::sync_channel(1);
     let source_request = |source: &str| EvalRequest::Source {
         source: source.into(),
         path: None,
     };
     let mut scheduler = Scheduler::default();
-    let Some(Work::Scenario(start)) = scheduler.next(&receive, &scenario) else {
+    let Some(Work::Scenario(start)) = scheduler.next(&receive, &notifications, &scenario) else {
         panic!("expected start");
     };
     scenario.run(&mut engine, start, Instant::now());
 
     for _ in 0..10 {
         send.send(source_request("first")).unwrap();
-        assert!(matches!(scheduler.next(&receive, &scenario),
-            Some(Work::Interactive(EvalRequest::Source { source, .. })) if source == "first"));
+        assert!(
+            matches!(scheduler.next(&receive, &notifications, &scenario),
+            Some(Work::Interactive(EvalRequest::Source { source, .. })) if source == "first")
+        );
         send.send(source_request("second")).unwrap();
-        let Some(Work::Scenario(resume)) = scheduler.next(&receive, &scenario) else {
+        let Some(Work::Scenario(resume)) = scheduler.next(&receive, &notifications, &scenario)
+        else {
             panic!("the ready timer must make progress despite the queued request");
         };
         assert!(scenario.run(&mut engine, resume, Instant::now()));
-        assert!(matches!(scheduler.next(&receive, &scenario),
-            Some(Work::Interactive(EvalRequest::Source { source, .. })) if source == "second"));
+        assert!(
+            matches!(scheduler.next(&receive, &notifications, &scenario),
+            Some(Work::Interactive(EvalRequest::Source { source, .. })) if source == "second")
+        );
         // Consume one more slice before the next contention pair.
-        let Some(Work::Scenario(resume)) = scheduler.next(&receive, &scenario) else {
+        let Some(Work::Scenario(resume)) = scheduler.next(&receive, &notifications, &scenario)
+        else {
             panic!("expected runnable timer");
         };
         scenario.run(&mut engine, resume, Instant::now());
     }
     drop(send);
-    assert!(scheduler.next(&receive, &scenario).is_none());
+    assert!(
+        scheduler
+            .next(&receive, &notifications, &scenario)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_wake_between_the_state_check_and_block_is_retained() {
+    let mut engine = Engine::new();
+    let scenario = Runtime::new(&mut engine);
+    let (send, receive) = mpsc::sync_channel(1);
+    let (wake, notifications) = mpsc::sync_channel(1);
+    let hold = send.clone();
+    let mut scheduler = Scheduler {
+        before_sleep: Some(Box::new(move || {
+            send.try_send(EvalRequest::Source {
+                source: "work".into(),
+                path: None,
+            })
+            .unwrap();
+            wake.try_send(()).unwrap();
+        })),
+        ..Default::default()
+    };
+    assert!(
+        matches!(scheduler.next(&receive, &notifications, &scenario),
+        Some(Work::Interactive(EvalRequest::Source { source, .. })) if source == "work")
+    );
+    drop(hold);
 }
 
 #[test]
 fn closing_request_channel_releases_a_worker_with_a_long_timer() {
     let (send, requests) = mpsc::sync_channel(1);
+    let (wake, notifications) = mpsc::sync_channel(1);
     let (responses, receive) = mpsc::channel();
     let (exited, done) = mpsc::channel();
     let handle = thread::spawn(move || {
@@ -170,7 +209,9 @@ fn closing_request_channel_releases_a_worker_with_a_long_timer() {
             Vec::new(),
             |_| {},
             requests,
+            notifications,
             responses,
+            None,
             &AtomicBool::new(false),
         );
         exited.send(()).unwrap();
@@ -179,12 +220,14 @@ fn closing_request_channel_releases_a_worker_with_a_long_timer() {
         source: "(scenario/start! (lambda () (scenario/sleep! 600000) (error \"resumed during shutdown\")))".into(),
         path: None,
     }).unwrap();
+    let _ = wake.try_send(());
     assert_eq!(receive.recv_timeout(WAIT).unwrap().output, "1");
     send.send(EvalRequest::Source {
         source: "(scenario/status)".into(),
         path: None,
     })
     .unwrap();
+    let _ = wake.try_send(());
     assert!(
         receive
             .recv_timeout(WAIT)
@@ -193,6 +236,7 @@ fn closing_request_channel_releases_a_worker_with_a_long_timer() {
             .contains("waiting")
     );
     drop(send);
+    let _ = wake.try_send(());
     done.recv_timeout(WAIT).unwrap();
     handle.join().unwrap();
     assert!(receive.try_recv().is_err());

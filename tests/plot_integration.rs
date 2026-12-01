@@ -20,8 +20,8 @@ fn sample(key: &str, value: ScalarValue, unit: &str, time: u64) -> Measurement {
         },
     }
 }
-fn current<'a>(connection: &'a Integration, key: &str) -> &'a Measurement {
-    &connection.measurements().get(key).expect(key).measurement
+fn current(connection: &Integration, key: &str) -> Measurement {
+    (*connection.measurements().get(key).expect(key).measurement).clone()
 }
 fn add(plots: &mut PlotState, name: &str, key: &str) {
     plots
@@ -1062,11 +1062,11 @@ fn mixed_scalar_requests_and_steel_plot_controls_share_one_socket() {
     assert_eq!(connection.phase(), Phase::Ready);
     assert_eq!(
         current(&connection, "enabled"),
-        &sample("enabled", ScalarValue::Boolean(true), "", 1234)
+        sample("enabled", ScalarValue::Boolean(true), "", 1234)
     );
     assert_eq!(
         current(&connection, "fault"),
-        &sample("fault", ScalarValue::Boolean(false), "", 1234)
+        sample("fault", ScalarValue::Boolean(false), "", 1234)
     );
     assert!(connection.measurements().get("unsubscribed").is_none());
     steel
@@ -1146,7 +1146,7 @@ fn mixed_scalar_requests_and_steel_plot_controls_share_one_socket() {
     // A get reply is journaled without replacing the subscribed observation.
     assert_eq!(
         current(&connection, "enabled"),
-        &sample("enabled", ScalarValue::Boolean(true), "", 1234)
+        sample("enabled", ScalarValue::Boolean(true), "", 1234)
     );
     let get = connection
         .journal
@@ -1242,13 +1242,13 @@ fn boolean_read_error_recovery_and_unsubscribe_update_current_states_after_ack()
     assert_eq!(current(&connection, "enabled").completed_at_unix_ms, 2000);
     assert_eq!(
         current(&connection, "fault"),
-        &sample("fault", ScalarValue::Boolean(false), "", 1000)
+        sample("fault", ScalarValue::Boolean(false), "", 1000)
     );
     sender.request(Request::Ping).unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 4));
     assert_eq!(
         current(&connection, "enabled"),
-        &sample("enabled", ScalarValue::Boolean(false), "", 3000)
+        sample("enabled", ScalarValue::Boolean(false), "", 3000)
     );
     sender
         .request(Request::Unsubscribe {
@@ -1271,7 +1271,7 @@ fn boolean_read_error_recovery_and_unsubscribe_update_current_states_after_ack()
     assert_eq!(connection.measurements().iter().len(), 1);
     assert_eq!(
         current(&connection, "fault"),
-        &sample("fault", ScalarValue::Boolean(false), "", 1000)
+        sample("fault", ScalarValue::Boolean(false), "", 1000)
     );
     assert!(connection.subscriptions.contains("fault")); // failed unsubscribe retains state
     let retained = connection.measurements().get("fault").unwrap().sequence;
@@ -1293,7 +1293,7 @@ fn boolean_read_error_recovery_and_unsubscribe_update_current_states_after_ack()
     });
     assert_eq!(
         current(&connection, "enabled"),
-        &sample("enabled", ScalarValue::Boolean(false), "", 5000)
+        sample("enabled", ScalarValue::Boolean(false), "", 5000)
     );
     assert_eq!(
         connection.measurements().get("enabled").unwrap().sequence,
@@ -1346,14 +1346,14 @@ fn boolean_disconnect_reconnect_requires_fresh_subscription_and_measurement() {
         });
         assert_eq!(
             current(&connection, "enabled"),
-            &sample(
+            sample(
                 "enabled",
                 ScalarValue::Boolean(number == 1),
                 "",
                 number * 1000
             )
         );
-        let entry = connection.measurements().get("enabled").unwrap();
+        let entry = connection.measurements().get("enabled").unwrap().clone();
         assert_eq!(entry.connection, number);
         assert_eq!(entry.sequence, number);
         sender.disconnect().unwrap();
@@ -1580,7 +1580,7 @@ fn current_measurements_follow_acknowledgements_and_share_samples_with_plots() {
         ("temperature", ScalarValue::Float(20.25), "degC"),
         ("enabled", ScalarValue::Boolean(true), ""),
     ] {
-        assert_eq!(current(&connection, key), &sample(key, value, unit, 1234));
+        assert_eq!(current(&connection, key), sample(key, value, unit, 1234));
     }
     assert!(connection.measurements().get("unsubscribed").is_none());
     assert_eq!(
@@ -1604,7 +1604,11 @@ fn current_measurements_follow_acknowledgements_and_share_samples_with_plots() {
     }
     sender.request(Request::Ping).unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 4));
-    let entry = connection.measurements().get("temperature").unwrap();
+    let entry = connection
+        .measurements()
+        .get("temperature")
+        .unwrap()
+        .clone();
     assert_eq!(entry.sequence, 4);
     let shared = entry.measurement.clone();
     for name in ["A", "Copy"] {
@@ -1626,7 +1630,11 @@ fn current_measurements_follow_acknowledgements_and_share_samples_with_plots() {
 
     sender.request(Request::Ping).unwrap();
     pump(&mut connection, &mut plots, |c, _| has_result(c, 5));
-    let entry = connection.measurements().get("temperature").unwrap();
+    let entry = connection
+        .measurements()
+        .get("temperature")
+        .unwrap()
+        .clone();
     assert_eq!(entry.sequence, 5);
     assert_eq!(
         *entry.measurement,
@@ -1659,7 +1667,11 @@ fn current_measurements_follow_acknowledgements_and_share_samples_with_plots() {
         sender.plot(command).unwrap();
     }
     connection.update(&mut plots);
-    let entry = connection.measurements().get("temperature").unwrap();
+    let entry = connection
+        .measurements()
+        .get("temperature")
+        .unwrap()
+        .clone();
     assert!(Arc::ptr_eq(&latest, &entry.measurement));
     assert_eq!(entry.sequence, 5);
     assert_eq!(connection.measurements().iter().len(), 3);

@@ -1,4 +1,5 @@
-(lambda (schedule! install-exit! take-exit! prepare-wait! entered! check-scope!)
+(lambda (schedule! install-exit! take-exit! prepare-wait! entered! check-scope!
+         prepare-measurement!)
   (define (leave! result)
     (let ((exit (take-exit!)))
       (exit result)))
@@ -19,8 +20,11 @@
           thunk
           (lambda () void)))))
 
-  (define (resume continuation)
-    (with-exit (lambda () (continuation void))))
+  (define (resume continuation result)
+    (with-exit (lambda () (continuation result))))
+
+  (define (check predicate value)
+    (predicate value))
 
   (define (start! thunk)
     (if (and (procedure? thunk) (not (continuation? thunk)))
@@ -33,4 +37,12 @@
     (entered!)
     void)
 
-  (list dispatch resume start! sleep!))
+  (define (wait-until! key predicate max-age-ms timeout-ms)
+    (if (and (procedure? predicate) (not (continuation? predicate)))
+        (prepare-measurement! key predicate max-age-ms timeout-ms)
+        (error "scenario/wait-until! expects a predicate callable with one argument"))
+    (let ((result (call/cc (lambda (continuation) (leave! (list #f continuation))))))
+      (entered!)
+      (if (car result) (cadr result) (error (cadr result)))))
+
+  (list dispatch resume start! sleep! wait-until! check))

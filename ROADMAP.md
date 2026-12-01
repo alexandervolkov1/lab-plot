@@ -9,6 +9,7 @@
 - Measurement intake and request delivery run in the root logic callback, including while plot redraws are withheld. [Measurement intake verification](docs/measurement-intake.md)
 - With lab-server v0.2.0, the Arduino PID panel uses parameter update policies to enable setpoint and gain edits in Auto. The controller retains output authority and manual power stays locked. [Processing guide](docs/processing.md)
 - A single cooperative Steel scenario can run, suspend on a timer and resume within the shared Engine while REPL and Controls continue to work between slices. [Scenario API](docs/scenarios.md)
+- A scenario can wait on the latest measurement of a confirmed subscription with a freshness limit and timeout. [Measurement waits](docs/scenarios.md#measurement-waits)
 - The client suite uses loopback transports and headless egui frames. The opt-in server contract covers the Arduino driver with memory-backed I/O, the EMA/PID plot path, and live PID retuning on a virtual thermal plant over TCP and WS. [Contract tests](tests/server_contract/src)
 - Against lab-server `master`, `server_status` has no client request variant or Steel function. `ping` is available in Rust only. External experiment Save is reachable via `(lab/component! "{\"action\":\"save\"}")` without a dedicated helper, GUI action, or Save-specific contract test. SQLite recording and audit are server features. WSS needs an external TLS endpoint in front of the server's loopback WS listener. [Protocol](https://github.com/alexandervolkov1/lab-server/blob/master/docs/protocol.md) · [Diagnostics](https://github.com/alexandervolkov1/lab-server/blob/master/docs/server-status.md) · [Processing API](https://github.com/alexandervolkov1/lab-server/blob/master/docs/processing-api.md)
 
@@ -21,8 +22,8 @@
 5. **Current measurement store (implemented).** Retain the latest accepted observation per subscribed key, including read errors, with monotonic acceptance time and stream invalidation.
 6. **Cooperative Steel continuation research (completed).** The pinned Engine can suspend and resume through a fixed Scheme dispatcher.
 7. **Timer scenario runtime (implemented).** Support one scenario, cooperative timer waits, cancellation and serial admission with the REPL and Controls.
-8. **Measurement-driven conditions.** After review of the timer runtime, agree on freshness, timeout, read errors and stream invalidation before implementing waits on the latest measurement.
-9. **Scenario integration coverage.** Exercise experiment conditions, stream loss and uncertain mutations with hardware-free cases after agreeing on the measurement wait contract.
+8. **Measurement-driven conditions (implemented).** Wait on current measurements with freshness, timeout and subscription-period checks.
+9. **Scenario integration coverage.** Exercise experiment conditions, stream loss and uncertain mutations with virtual and loopback fixtures.
 10. **Automatically updated control-panel readouts.** Specify how readouts bind to current observations and present unavailable or stale readings.
 11. **Additional server APIs and stabilization.** Prioritize compatibility gaps and decide which need first-class APIs and integration coverage.
 
@@ -32,5 +33,5 @@
 
 ## Open decisions
 
-- Agree on how measurement conditions select a fresh value and how timeout, read errors, unsubscribe, disconnect, stream loss and reconnect affect a wait.
+- Agree on a separate contract before supporting equipment workflows across reconnects.
 - Decide which server diagnostics and experiment management operations belong in Steel or the GUI, and which warrant compatibility tests against `master`.

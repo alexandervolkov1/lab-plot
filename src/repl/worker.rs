@@ -7,7 +7,9 @@ use std::{
     time::Instant,
 };
 
-use lab_plot::{control_panels::CallbackCompletion, steel_callbacks::SteelCallbacks};
+use lab_plot::{
+    control_panels::CallbackCompletion, integration::ControlSender, steel_callbacks::SteelCallbacks,
+};
 use steel::{SteelVal, steel_vm::engine::Engine};
 
 use super::{
@@ -27,10 +29,17 @@ enum Work {
 struct Scheduler {
     pending: Option<EvalRequest>,
     prefer_scenario: bool,
+    #[cfg(test)]
+    before_sleep: Option<Box<dyn FnOnce()>>,
 }
 
 impl Scheduler {
-    fn next(&mut self, requests: &Receiver<EvalRequest>, scenario: &Runtime) -> Option<Work> {
+    fn next(
+        &mut self,
+        requests: &Receiver<EvalRequest>,
+        notifications: &Receiver<()>,
+        scenario: &Runtime,
+    ) -> Option<Work> {
         loop {
             if self.pending.is_none() {
                 match requests.try_recv() {
@@ -50,16 +59,20 @@ impl Scheduler {
                 self.prefer_scenario = true;
                 return Some(Work::Interactive(request));
             }
-            self.pending = match next {
+            #[cfg(test)]
+            if let Some(hook) = self.before_sleep.take() {
+                hook();
+            }
+            match next {
                 Next::Timer(deadline) => {
-                    match requests.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    match notifications
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     {
-                        Ok(request) => Some(request),
-                        Err(RecvTimeoutError::Timeout) => None,
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => (),
                         Err(RecvTimeoutError::Disconnected) => return None,
                     }
                 }
-                Next::Idle => Some(requests.recv().ok()?),
+                Next::Idle => notifications.recv().ok()?,
                 Next::Ready(_) => unreachable!("a ready scenario or request was selected"),
             };
         }
@@ -70,12 +83,14 @@ pub(super) fn run(
     preload_scripts: Vec<PathBuf>,
     configure: impl FnOnce(&mut Engine),
     requests: Receiver<EvalRequest>,
+    notifications: Receiver<()>,
     responses: Sender<EvalResponse>,
+    measurements: Option<ControlSender>,
     scenario_running: &AtomicBool,
 ) {
     let mut engine = Engine::new();
     let callbacks = SteelCallbacks::new(&mut engine);
-    let scenario = Runtime::new(&mut engine);
+    let scenario = Runtime::with_measurements(&mut engine, measurements);
     configure(&mut engine);
     for (index, path) in preload_scripts.iter().enumerate() {
         let result = preload(&mut engine, path);
@@ -106,7 +121,7 @@ pub(super) fn run(
         prefer_scenario: true,
         ..Scheduler::default()
     };
-    while let Some(work) = scheduler.next(&requests, &scenario) {
+    while let Some(work) = scheduler.next(&requests, &notifications, &scenario) {
         match work {
             Work::Interactive(request) => {
                 let mut response = evaluate_request(&mut engine, &callbacks, &scenario, request);

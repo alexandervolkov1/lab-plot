@@ -28,11 +28,12 @@ impl LabPlot {
     fn new(preload_scripts: Vec<PathBuf>) -> Self {
         let connection = Integration::default();
         let sender = connection.sender();
-        let repl = repl::Repl::new(preload_scripts, move |engine| {
-            register_plot_functions(engine, sender.clone());
-            register_lab_functions(engine, sender.clone());
-            register_ui_functions(engine, sender);
-        });
+        let repl =
+            repl::Repl::with_measurements(preload_scripts, Some(sender.clone()), move |engine| {
+                register_plot_functions(engine, sender.clone());
+                register_lab_functions(engine, sender.clone());
+                register_ui_functions(engine, sender);
+            });
 
         Self {
             repl,
@@ -68,6 +69,7 @@ impl LabPlot {
         }
         // eframe can run just App::logic for a hidden root viewport.
         if self.repl.handle_close_request(ctx) {
+            self.repl.begin_close();
             self.connection.begin_close();
             let command = if self.connection.is_closed() {
                 egui::ViewportCommand::Close
@@ -241,40 +243,46 @@ fn journal_current_state(ui: &mut egui::Ui, connection: &Integration, plots: &Pl
         ui.label(key);
     }
 
+    let (booleans, errors) = {
+        let measurements = connection.measurements();
+        let mut booleans = Vec::new();
+        let mut errors = Vec::new();
+        for (_, entry) in measurements.iter() {
+            match &entry.measurement.reading {
+                Reading::Value {
+                    value: ScalarValue::Boolean(value),
+                    ..
+                } => {
+                    booleans.push((entry.measurement.clone(), *value));
+                }
+                Reading::Error(_) => errors.push(entry.measurement.clone()),
+                _ => (),
+            }
+        }
+        (booleans, errors)
+    };
     ui.strong("Boolean signals");
-    let mut booleans = connection
-        .measurements()
-        .iter()
-        .filter_map(|(key, entry)| match &entry.measurement.reading {
-            Reading::Value {
-                value: ScalarValue::Boolean(value),
-                ..
-            } => Some((key, value, entry.measurement.completed_at_unix_ms)),
-            _ => None,
-        })
-        .peekable();
-    if booleans.peek().is_none() {
+    if booleans.is_empty() {
         ui.weak("No current Boolean observations");
     }
-    for (key, value, timestamp) in booleans {
+    for (measurement, value) in booleans {
+        let key = &measurement.key;
+        let timestamp = measurement.completed_at_unix_ms;
         let time = measurement_time(timestamp).unwrap_or_else(|| "invalid timestamp".into());
         ui.label(format!("{key}: {value}\n{time} ({timestamp} Unix ms)"));
     }
 
     ui.strong("Read errors");
-    let mut errors = connection
-        .measurements()
-        .iter()
-        .filter_map(|(key, entry)| match &entry.measurement.reading {
-            Reading::Error(error) => Some((key, error)),
-            _ => None,
-        })
-        .peekable();
-    if errors.peek().is_none() {
+    if errors.is_empty() {
         ui.weak("No read errors");
     }
-    for (key, error) in errors {
-        ui.colored_label(ui.visuals().error_fg_color, format!("{key}: {error}"));
+    for measurement in errors {
+        if let Reading::Error(error) = &measurement.reading {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("{}: {error}", measurement.key),
+            );
+        }
     }
     // Curve diagnostics also live in state, so they survive message eviction.
     for (name, series) in &plots.series {
@@ -1155,7 +1163,7 @@ mod tests {
             assert_eq!(app.connection.phase(), Phase::Ready);
             let history = &app.plots.series["Heater"].points;
             assert_eq!(history.len(), expected as usize);
-            let latest = app.connection.measurements().get(KEYS[0]).unwrap();
+            let latest = app.connection.measurements().get(KEYS[0]).unwrap().clone();
             assert!(Arc::ptr_eq(
                 &latest.measurement,
                 history.back().unwrap().measurement.as_ref().unwrap()

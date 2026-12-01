@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -12,7 +13,12 @@ use steel::{
     },
 };
 
+use lab_plot::{integration::ControlSender, steel_api::scalar};
+
 use super::{bounded_text, results};
+
+mod latest;
+use latest::{Latest, Observation};
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +27,23 @@ mod tests;
 pub(super) enum Ready {
     Start(u64),
     Resume { scenario: u64, suspension: u64 },
+    Measure { scenario: u64, suspension: u64 },
+}
+
+impl Ready {
+    fn wait_ids(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Start(_) => None,
+            Self::Resume {
+                scenario,
+                suspension,
+            }
+            | Self::Measure {
+                scenario,
+                suspension,
+            } => Some((scenario, suspension)),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,21 +59,26 @@ struct Scheduled {
     committed: bool,
 }
 
-struct Timer {
+struct Suspension {
     suspension: u64,
-    deadline: Instant,
+    condition: WaitCondition,
+}
+
+enum WaitCondition {
+    Timer(Instant),
+    Latest(Latest),
 }
 
 struct Waiting {
     id: u64,
-    timer: Timer,
+    suspension: Suspension,
     continuation: RootedSteelVal,
 }
 
 enum Slice {
     Entering,
     Executing,
-    Yielding(Timer),
+    Yielding(Suspension),
 }
 
 struct Running {
@@ -77,6 +105,8 @@ struct Registry {
     state: State,
     last_scenario: u64,
     last_suspension: u64,
+    measurements: Option<ControlSender>,
+    in_predicate: bool,
 }
 
 thread_local! {
@@ -87,10 +117,19 @@ thread_local! {
 pub(super) struct Runtime {
     dispatch: RootedSteelVal,
     resume: RootedSteelVal,
+    predicate: RootedSteelVal,
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub(super) fn new(engine: &mut Engine) -> Self {
+        Self::with_measurements(engine, None)
+    }
+
+    pub(super) fn with_measurements(
+        engine: &mut Engine,
+        measurements: Option<ControlSender>,
+    ) -> Self {
         let mut native = BuiltInModule::new("scenario-runtime");
         native
             .register_fn("schedule!", schedule)
@@ -98,7 +137,8 @@ impl Runtime {
             .register_fn("take-exit!", take_exit)
             .register_fn("prepare-wait!", prepare_wait)
             .register_fn("entered!", entered)
-            .register_fn("check-scope!", check_scope);
+            .register_fn("check-scope!", check_scope)
+            .register_fn("prepare-measurement!", prepare_measurement);
         let args = [
             "schedule!",
             "install-exit!",
@@ -106,6 +146,7 @@ impl Runtime {
             "prepare-wait!",
             "entered!",
             "check-scope!",
+            "prepare-measurement!",
         ]
         .map(|name| native.get(name.into()));
         let factory = engine
@@ -122,14 +163,19 @@ impl Runtime {
         let runtime = Self {
             dispatch: procedures[0].as_rooted(),
             resume: procedures[1].as_rooted(),
+            predicate: procedures[5].as_rooted(),
         };
         engine.register_value("scenario/start!", procedures[2].clone());
         engine.register_value("scenario/sleep!", procedures[3].clone());
+        engine.register_value("scenario/wait-until!", procedures[4].clone());
         engine.register_fn("scenario/status", status);
         engine.register_fn("scenario/cancel!", cancel);
         REGISTRY.with(|slot| {
             assert!(slot.borrow().is_none());
-            *slot.borrow_mut() = Some(Registry::default());
+            *slot.borrow_mut() = Some(Registry {
+                measurements,
+                ..Registry::default()
+            });
         });
         runtime
     }
@@ -155,6 +201,105 @@ impl Runtime {
     }
 
     pub(super) fn run(&self, engine: &mut Engine, ready: Ready, now: Instant) -> bool {
+        if matches!(ready, Ready::Measure { .. }) {
+            return self.measure(engine, ready, now);
+        }
+        let measurement = with_registry(|registry| Ok(registry.latest(ready).is_some()))
+            .expect("scenario runtime installed");
+        if measurement {
+            return self.resume_measurement(engine, ready, now);
+        }
+        self.dispatch(engine, ready, now, SteelVal::Void)
+    }
+
+    fn measure(&self, engine: &mut Engine, ready: Ready, now: Instant) -> bool {
+        let Some((observation, predicate)) = with_registry(|registry| {
+            let Some(latest) = registry.latest(ready) else {
+                return Ok(None);
+            };
+            if latest.outcome.is_some() {
+                return Ok(None);
+            }
+            let observation = latest.inspect(registry.source(), now);
+            let predicate = if let Observation::Test { sequence, .. } = observation {
+                let latest = registry.latest_mut(ready).expect("same measurement wait");
+                latest.last_checked = Some(sequence);
+                Some(Rc::clone(&latest.predicate))
+            } else {
+                None
+            };
+            Ok(Some((observation, predicate)))
+        })
+        .expect("scenario runtime installed") else {
+            return false;
+        };
+        let outcome = match observation {
+            Observation::Pending => return false,
+            Observation::Error(error) => Some(Err(error)),
+            Observation::Test { sequence, value } => {
+                let predicate = predicate.expect("predicate check is rooted");
+                with_registry(|registry| {
+                    registry.in_predicate = true;
+                    Ok(())
+                })
+                .expect("scenario runtime installed");
+                let result = match engine.call_function_with_args(
+                    self.predicate.value().clone(),
+                    vec![predicate.value().clone(), scalar(value)],
+                ) {
+                    Ok(SteelVal::BoolV(result)) => Ok(result),
+                    Ok(_) => Err("predicate must return a Boolean".into()),
+                    Err(error) => Err(format!("predicate failed: {error}")),
+                };
+                with_registry(|registry| {
+                    registry.in_predicate = false;
+                    Ok(registry.latest(ready).and_then(|latest| {
+                        latest.confirm(registry.source(), sequence, value, result, Instant::now())
+                    }))
+                })
+                .expect("scenario runtime installed")
+            }
+        };
+        with_registry(|registry| {
+            if let Some(latest) = registry.latest_mut(ready) {
+                latest.outcome = outcome;
+            }
+            Ok(())
+        })
+        .expect("scenario runtime installed");
+        true
+    }
+
+    fn resume_measurement(&self, engine: &mut Engine, ready: Ready, now: Instant) -> bool {
+        let outcome = with_registry(|registry| {
+            let latest = registry.latest_mut(ready).expect("measurement waiting");
+            let outcome = latest.outcome.take();
+            let latest = registry.latest(ready).expect("same measurement wait");
+            Ok(outcome.and_then(|outcome| match outcome {
+                // Interactive work may run between the predicate and resume.
+                Ok((sequence, value)) => {
+                    latest.confirm(registry.source(), sequence, value, Ok(true), now)
+                }
+                Err(error) => Some(Err(error)),
+            }))
+        })
+        .expect("scenario runtime installed");
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        let packet = match outcome {
+            Ok((_, value)) => [SteelVal::BoolV(true), scalar(value)],
+            Err(error) => [SteelVal::BoolV(false), SteelVal::StringV(error.into())],
+        };
+        self.dispatch(
+            engine,
+            ready,
+            now,
+            SteelVal::ListV(packet.into_iter().collect()),
+        )
+    }
+
+    fn dispatch(&self, engine: &mut Engine, ready: Ready, now: Instant, value: SteelVal) -> bool {
         let Some(root) = with_registry(|registry| Ok(registry.take_ready(ready, now)))
             .expect("scenario runtime installed")
         else {
@@ -163,7 +308,8 @@ impl Runtime {
         let target = root.value().clone();
         let (dispatcher, args) = match ready {
             Ready::Start(id) => (&self.dispatch, vec![target, integer(id)]),
-            Ready::Resume { .. } => (&self.resume, vec![target]),
+            Ready::Resume { .. } => (&self.resume, vec![target, value]),
+            Ready::Measure { .. } => unreachable!("a predicate cannot dispatch a continuation"),
         };
         // The consumed root stays live throughout this call, including errors.
         let result = engine.call_function_with_args(dispatcher.value().clone(), args);
@@ -180,9 +326,9 @@ impl Runtime {
                 (SteelVal::BoolV(true), Slice::Executing) => {
                     State::Completed(running.id, bounded_text(&results::format(&values[1])))
                 }
-                (SteelVal::BoolV(false), Slice::Yielding(timer)) => State::Waiting(Waiting {
+                (SteelVal::BoolV(false), Slice::Yielding(suspension)) => State::Waiting(Waiting {
                     id: running.id,
-                    timer,
+                    suspension,
                     continuation: values[1].as_rooted(),
                 }),
                 _ => State::Failed(running.id, "Unexpected scenario dispatcher exit".into()),
@@ -206,24 +352,65 @@ impl Drop for Runtime {
 }
 
 impl Registry {
+    fn source(&self) -> &ControlSender {
+        self.measurements
+            .as_ref()
+            .expect("registered measurement wait")
+    }
+
+    fn latest(&self, ready: Ready) -> Option<&Latest> {
+        let State::Waiting(waiting) = &self.state else {
+            return None;
+        };
+        let WaitCondition::Latest(latest) = &waiting.suspension.condition else {
+            return None;
+        };
+        (ready.wait_ids() == Some((waiting.id, waiting.suspension.suspension))).then_some(latest)
+    }
+
+    fn latest_mut(&mut self, ready: Ready) -> Option<&mut Latest> {
+        let State::Waiting(waiting) = &mut self.state else {
+            return None;
+        };
+        let WaitCondition::Latest(latest) = &mut waiting.suspension.condition else {
+            return None;
+        };
+        (ready.wait_ids() == Some((waiting.id, waiting.suspension.suspension))).then_some(latest)
+    }
+
     fn next(&self, now: Instant) -> Next {
         match &self.state {
             State::Scheduled(scheduled) if scheduled.committed => {
                 Next::Ready(Ready::Start(scheduled.id))
             }
-            State::Waiting(waiting) if now >= waiting.timer.deadline => {
-                Next::Ready(Ready::Resume {
-                    scenario: waiting.id,
-                    suspension: waiting.timer.suspension,
-                })
-            }
-            State::Waiting(waiting) => Next::Timer(waiting.timer.deadline),
+            State::Waiting(w) => match &w.suspension.condition {
+                WaitCondition::Timer(deadline) if now >= *deadline => Next::Ready(Ready::Resume {
+                    scenario: w.id,
+                    suspension: w.suspension.suspension,
+                }),
+                WaitCondition::Timer(deadline) => Next::Timer(*deadline),
+                WaitCondition::Latest(latest) => {
+                    if latest.outcome.is_some() {
+                        Next::Ready(Ready::Resume {
+                            scenario: w.id,
+                            suspension: w.suspension.suspension,
+                        })
+                    } else if matches!(latest.inspect(self.source(), now), Observation::Pending) {
+                        Next::Timer(latest.deadline)
+                    } else {
+                        Next::Ready(Ready::Measure {
+                            scenario: w.id,
+                            suspension: w.suspension.suspension,
+                        })
+                    }
+                }
+            },
             _ => Next::Idle,
         }
     }
 
     fn take_ready(&mut self, ready: Ready, now: Instant) -> Option<RootedSteelVal> {
-        if self.next(now) != Next::Ready(ready) {
+        if self.latest(ready).is_none() && self.next(now) != Next::Ready(ready) {
             return None;
         }
         let (id, root, slice) = match std::mem::take(&mut self.state) {
@@ -257,13 +444,19 @@ fn allocate(last: &mut u64, what: &str) -> Result<u64, String> {
     Ok(*last)
 }
 
-fn accepts_zero(procedure: &SteelVal) -> bool {
+fn accepts_arity(procedure: &SteelVal, count: usize) -> bool {
     let builtin = match procedure {
         SteelVal::Closure(closure) => {
-            return closure.arity() == usize::from(closure.is_multi_arity());
+            return if closure.is_multi_arity() {
+                count >= closure.arity().saturating_sub(1)
+            } else {
+                count == closure.arity()
+            };
         }
         SteelVal::BoxedFunction(function) => {
-            return function.get_arity().is_none_or(|arity| arity == 0);
+            return function
+                .get_arity()
+                .is_none_or(|arity| arity as usize == count);
         }
         SteelVal::FuncV(function) => BuiltInFunctionType::Reference(*function),
         SteelVal::MutFunc(function) => BuiltInFunctionType::Mutable(*function),
@@ -272,19 +465,22 @@ fn accepts_zero(procedure: &SteelVal) -> bool {
         // expose their callable targets through its public Rust API.
         _ => return true,
     };
-    get_function_metadata(builtin).is_none_or(|metadata| {
-        matches!(
-            metadata.arity,
-            Arity::Exact(0) | Arity::AtLeast(0) | Arity::AtMost(_) | Arity::Range(0, _)
-        )
+    get_function_metadata(builtin).is_none_or(|metadata| match metadata.arity {
+        Arity::Exact(n) => count == n,
+        Arity::AtLeast(n) => count >= n,
+        Arity::AtMost(n) => count <= n,
+        Arity::Range(min, max) => (min..=max).contains(&count),
     })
 }
 
 fn schedule(thunk: SteelVal) -> Result<SteelVal, String> {
-    if !accepts_zero(&thunk) {
+    if !accepts_arity(&thunk, 0) {
         return Err("scenario/start! expects a procedure callable with zero arguments".into());
     }
     with_registry(|registry| {
+        if registry.in_predicate {
+            return Err("Cannot start a scenario inside a measurement predicate".into());
+        }
         if matches!(
             registry.state,
             State::Scheduled(_) | State::Running(_) | State::Waiting(_)
@@ -325,7 +521,16 @@ fn status() -> Result<SteelVal, String> {
             State::Idle => (None, "idle", None, None, None),
             State::Scheduled(s) => (Some(s.id), "scheduled", None, None, None),
             State::Running(r) => (Some(r.id), "running", None, None, None),
-            State::Waiting(w) => (Some(w.id), "waiting", Some("timer"), None, None),
+            State::Waiting(w) => (
+                Some(w.id),
+                "waiting",
+                Some(match &w.suspension.condition {
+                    WaitCondition::Timer(_) => "timer",
+                    WaitCondition::Latest(_) => "measurement",
+                }),
+                None,
+                None,
+            ),
             State::Completed(id, result) => {
                 (Some(*id), "completed", None, Some(result.as_str()), None)
             }
@@ -335,11 +540,23 @@ fn status() -> Result<SteelVal, String> {
         let list = |values: Vec<_>| SteelVal::ListV(values.into_iter().collect());
         let absent = || list(vec![]);
         let text = |value: &str| SteelVal::StringV(value.to_owned().into());
+        let wait_key = match &registry.state {
+            State::Waiting(Waiting {
+                suspension:
+                    Suspension {
+                        condition: WaitCondition::Latest(latest),
+                        ..
+                    },
+                ..
+            }) => text(&latest.key),
+            _ => absent(),
+        };
         Ok(list(
             [
                 ("id", id.map(integer).unwrap_or_else(absent)),
                 ("state", text(state)),
                 ("wait_kind", wait.map(text).unwrap_or_else(absent)),
+                ("wait_key", wait_key),
                 ("result", result.map(text).unwrap_or_else(absent)),
                 ("error", error.map(text).unwrap_or_else(absent)),
             ]
@@ -376,28 +593,93 @@ fn take_exit() -> Result<SteelVal, String> {
 
 fn prepare_wait(milliseconds: SteelVal) -> Result<(), String> {
     with_registry(|registry| {
-        let State::Running(running) = &mut registry.state else {
-            return Err("scenario/sleep! requires a running scenario".into());
+        registry.check_wait("scenario/sleep!")?;
+        let milliseconds = duration(milliseconds)
+            .ok_or("scenario/sleep! expects a nonnegative integer in the u64 range")?;
+        let deadline = Instant::now()
+            .checked_add(milliseconds)
+            .ok_or("Scenario timer deadline overflow")?;
+        registry.stage(WaitCondition::Timer(deadline))
+    })
+}
+
+fn duration(milliseconds: SteelVal) -> Option<Duration> {
+    match milliseconds {
+        SteelVal::IntV(number) => u64::try_from(number).ok(),
+        SteelVal::BigNum(number) => number.to_string().parse().ok(),
+        _ => None,
+    }
+    .map(Duration::from_millis)
+}
+
+fn prepare_measurement(
+    key: SteelVal,
+    predicate: SteelVal,
+    max_age: SteelVal,
+    timeout: SteelVal,
+) -> Result<(), String> {
+    with_registry(|registry| {
+        registry.check_wait("scenario/wait-until!")?;
+        let SteelVal::StringV(key) = key else {
+            return Err("scenario/wait-until! expects a nonempty string key".into());
+        };
+        let key = key.as_str();
+        if key.is_empty() {
+            return Err("scenario/wait-until! expects a nonempty string key".into());
+        }
+        let invalid = |reason| format!("Waiting for {key:?}: {reason}");
+        if !accepts_arity(&predicate, 1) {
+            return Err(invalid("predicate must be callable with one argument"));
+        }
+        let max_age = duration(max_age)
+            .filter(|age| !age.is_zero())
+            .ok_or_else(|| invalid("max-age-ms must be a positive integer in the u64 range"))?;
+        let timeout = duration(timeout)
+            .ok_or_else(|| invalid("timeout-ms must be a nonnegative integer in the u64 range"))?;
+        let source = registry
+            .measurements
+            .as_ref()
+            .ok_or_else(|| invalid("measurement source unavailable"))?;
+        let latest = Latest::register(
+            source,
+            key.to_owned(),
+            predicate.as_rooted(),
+            max_age,
+            timeout,
+        )?;
+        registry.stage(WaitCondition::Latest(latest))
+    })
+}
+
+impl Registry {
+    fn check_wait(&self, name: &str) -> Result<(), String> {
+        if self.in_predicate {
+            return Err(format!(
+                "{name} is unavailable inside a measurement predicate"
+            ));
+        }
+        let State::Running(running) = &self.state else {
+            return Err(format!("{name} requires a running scenario"));
         };
         if !matches!(running.slice, Slice::Executing) || running.exit.is_none() {
-            return Err("scenario/sleep! is unavailable during continuation transfer".into());
+            return Err(format!(
+                "{name} is unavailable during continuation transfer"
+            ));
         }
-        let milliseconds = match milliseconds {
-            SteelVal::IntV(number) => u64::try_from(number).ok(),
-            SteelVal::BigNum(number) => number.to_string().parse().ok(),
-            _ => None,
-        }
-        .ok_or("scenario/sleep! expects a nonnegative integer in the u64 range")?;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(milliseconds))
-            .ok_or("Scenario timer deadline overflow")?;
-        let suspension = allocate(&mut registry.last_suspension, "Suspension")?;
-        running.slice = Slice::Yielding(Timer {
+        Ok(())
+    }
+
+    fn stage(&mut self, condition: WaitCondition) -> Result<(), String> {
+        let State::Running(running) = &mut self.state else {
+            unreachable!("checked scenario wait");
+        };
+        let suspension = allocate(&mut self.last_suspension, "Suspension")?;
+        running.slice = Slice::Yielding(Suspension {
             suspension,
-            deadline,
+            condition,
         });
         Ok(())
-    })
+    }
 }
 
 fn entered() -> Result<(), String> {

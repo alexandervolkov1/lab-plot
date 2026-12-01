@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CurrentMeasurement {
     pub measurement: Arc<Measurement>,
     /// Local time of acceptance by the store, distinct from server completion.

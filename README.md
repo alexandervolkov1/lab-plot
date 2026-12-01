@@ -84,6 +84,11 @@ REPL и Controls. Состояние доступно через `scenario/statu
 `lab-plot.exe --preload-script scripts/scenario-demo.scm`.
 [API и ограничения](docs/scenarios.md)
 
+Для условий по измерениям используйте
+`(scenario/wait-until! key predicate max-age-ms timeout-ms)` с подтверждённой
+подпиской. Пример для виртуальной печи показывает ожидание температуры,
+выдержку и смену уставки. [Настройка и запуск](docs/scenarios.md#virtual-furnace-demo)
+
 ### Компоненты сервера
 
 Параметры серверных компонентов можно менять одним запросом:

@@ -154,6 +154,10 @@ pub struct ClientSender {
     worker: thread::Thread,
 }
 impl ClientSender {
+    pub(crate) fn state(&self) -> ClientState {
+        lock(&self.shared).state.clone()
+    }
+
     /// Returns an ID only after bounded queue admission. Every error means this
     /// call was not enqueued or sent. Does not wait for socket I/O or queue space.
     pub fn request(&self, request: Request) -> Result<u64, RequestError> {
@@ -235,7 +239,7 @@ impl Client {
     }
     /// Available independently of the event queue, including on overflow.
     pub fn state(&self) -> ClientState {
-        lock(&self.sender.shared).state.clone()
+        self.sender.state()
     }
     pub fn try_recv(&self) -> Option<ClientEvent> {
         self.try_recv_with_readiness().map(|(event, _)| event)

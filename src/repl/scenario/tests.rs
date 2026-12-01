@@ -7,6 +7,8 @@ use steel::rvals::Custom;
 
 use super::*;
 
+mod measurement;
+
 struct Fixture {
     runtime: Runtime,
     engine: Engine,
