@@ -523,6 +523,7 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::{thread, time::Instant};
     use test_support::*;
 
@@ -634,6 +635,133 @@ mod tests {
                 format!("{failure}: application closed; no automatic retry")
             );
             server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stream_failures_stop_points_and_finalize_set_without_retry() {
+        for (error, stop_reason) in [
+            (
+                Some("observation_data_lost"),
+                StopReason::ObservationDataLost,
+            ),
+            (
+                Some("observation_stream_closed"),
+                StopReason::ObservationStreamClosed,
+            ),
+            (None, StopReason::Eof),
+        ] {
+            let (address, server) = mock(move |mut socket| {
+                hello(&mut socket);
+                read(&mut socket);
+                send(&mut socket, json!({"id":2,"status":"ok","keys":["a"]}));
+                send(
+                    &mut socket,
+                    json!({"event":"measurement","status":"ok","key":"a","value":1,"unit":"degC","completed_at_unix_ms":1000}),
+                );
+                assert_eq!(
+                    read(&mut socket),
+                    json!({"id":3,"op":"set","key":"power","value":20})
+                );
+                send(
+                    &mut socket,
+                    json!({"event":"measurement","status":"ok","key":"a","value":2,"unit":"degC","completed_at_unix_ms":2000}),
+                );
+                if let Some(error) = error {
+                    send(&mut socket, json!({"status":"error","error":error}));
+                } else {
+                    socket
+                        .get_mut()
+                        .shutdown(std::net::Shutdown::Write)
+                        .unwrap();
+                }
+                until_closed(&mut socket);
+            });
+            let mut connection = Integration::default();
+            let mut plots = PlotState::default();
+            plots
+                .apply(PlotCommand::Add {
+                    name: "A".into(),
+                    unit: "degC".into(),
+                })
+                .unwrap();
+            plots
+                .apply(PlotCommand::Bind {
+                    name: "A".into(),
+                    key: "a".into(),
+                })
+                .unwrap();
+            let sender = connection.sender();
+            sender.connect(address).unwrap();
+            until(&mut connection, &mut plots, |c| c.phase() == Phase::Ready);
+            sender
+                .request(Request::Subscribe {
+                    keys: vec!["a".into()],
+                })
+                .unwrap();
+            until(&mut connection, &mut plots, |c| {
+                c.measurements().get("a").is_some()
+            });
+            assert_eq!(plots.series["A"].points.len(), 1);
+            sender
+                .request(Request::Set {
+                    key: "power".into(),
+                    value: ScalarValue::Integer(20),
+                })
+                .unwrap();
+            server.join().unwrap();
+            // The socket closes before the worker publishes Stopped. Wait for
+            // the worker to finish without draining the queued measurement.
+            let client = connection.client.as_ref().unwrap();
+            let deadline = Instant::now() + WAIT;
+            while !client.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not finish: {:?}",
+                    client.state()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(client.state(), ClientState::Stopped(stop_reason));
+            // Drain the measurement, request result, Stopped and any server error.
+            assert_eq!(
+                connection.update(&mut plots),
+                3 + usize::from(error.is_some())
+            );
+            assert_eq!(connection.phase(), Phase::Stopped);
+            assert_eq!(connection.measurements().iter().len(), 0);
+            assert!(connection.stream_error.is_some());
+            assert_eq!(plots.series["A"].points.len(), 1);
+            let finals: Vec<_> = connection
+                .journal
+                .iter()
+                .filter(|e| e.request_id() == Some(3))
+                .collect();
+            assert_eq!(finals.len(), 1);
+            assert!(matches!(
+                finals[0].result,
+                JournalResult::RequestFailed {
+                    failure: RequestFailure::OutcomeUnknown,
+                    ..
+                }
+            ));
+            if let Some(error) = error {
+                assert!(connection.journal.iter().any(|e| e.text().contains(error)));
+            }
+            let persistent = connection.stream_error.clone();
+            for _ in 0..201 {
+                sender
+                    .plot(PlotCommand::Bind {
+                        name: "missing".into(),
+                        key: "a".into(),
+                    })
+                    .unwrap();
+            }
+            connection.update(&mut plots);
+            assert_eq!(connection.stream_error, persistent);
+            assert!(connection.evicted > 0);
+            assert!(sender.request(Request::Ping).is_err());
+            assert_eq!(connection.measurements().iter().len(), 0);
         }
     }
 }
