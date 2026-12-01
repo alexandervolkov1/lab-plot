@@ -57,6 +57,56 @@ fn measurement(key: &str, value: Value) -> Value {
 }
 
 #[test]
+fn component_data_and_explicit_server_errors_survive_worker_delivery() {
+    let (address, server) = mock(|mut socket| {
+        hello(&mut socket);
+        for id in 2..=4 {
+            assert_eq!(
+                read(&mut socket),
+                json!({"id":id,"op":"components","command":{"action":"list"}})
+            );
+            send(
+                &mut socket,
+                match id {
+                    2 => json!({"id":id,"status":"ok","data":{"revision":17}}),
+                    3 => json!({"id":id,"status":"error","error":"runtime_timeout"}),
+                    _ => json!({"id":id,"status":"error","error":"outcome_unknown"}),
+                },
+            );
+        }
+        until_closed(&mut socket);
+    });
+    let client = ready(address, ClientOptions::default());
+    let responses = [
+        ResponseData::Components(json!({"revision":17})),
+        ResponseData::Error(ServerError {
+            error: "runtime_timeout".into(),
+            key: None,
+        }),
+        ResponseData::Error(ServerError {
+            error: "outcome_unknown".into(),
+            key: None,
+        }),
+    ];
+    for (id, data) in (2..).zip(responses) {
+        assert_eq!(
+            client
+                .sender()
+                .request(Request::Components {
+                    command: json!({"action":"list"})
+                })
+                .unwrap(),
+            id
+        );
+        assert_eq!(event(&client), ClientEvent::Response(Response { id, data }));
+    }
+    assert_eq!(client.state(), ClientState::Ready);
+    client.request_shutdown();
+    assert_eq!(stopped(&client), (vec![], StopReason::Shutdown));
+    server.join().unwrap();
+}
+
+#[test]
 fn boolean_describe_and_get_results_keep_one_ready_connection() {
     let (address, server) = mock(|mut socket| {
         hello(&mut socket);

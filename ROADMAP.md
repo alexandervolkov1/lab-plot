@@ -14,10 +14,12 @@
 1. **Dynamic plot panes and curve colors (implemented).** Provide pane layout and appearance controls in Steel while keeping one Rust curve store.
 2. **Programmable control panels in a separate window (implemented).** Provide buttons, numbers, toggles, and text readouts.
 3. **Calls to user-defined Steel functions from controls (implemented).** Dispatch serially and report outcomes to Controls and the REPL history.
-4. **Consistent network failure semantics.** Review the socket worker's `ResponseUnavailable` classification for attempted component mutations alongside the bridge's `OutcomeUnknown` fallback. Keep the no-retry invariant.
-5. **Waiting for experiment conditions.** Specify how Steel waits for measurement or server conditions while the GUI stays responsive. Use hardware-free cases for timeout, stream loss, and uncertain mutations.
-6. **Managed scenario execution.** Support user-authored, repeatable sequences of ordered commands over the shared session. Keep measurement delivery in Rust and instrument and controller semantics in lab-server. Add contract coverage for the agreed behavior.
-7. **Additional server APIs and stabilization.** Prioritize compatibility gaps and decide which need first-class APIs and integration coverage.
+4. **Consistent network failure semantics (implemented).** Classify missing replies consistently in the worker and bridge. Treat all component requests as potentially mutating and preserve the no-retry invariant.
+5. **Current measurement store.** Define ownership, freshness, and invalidation on stream loss or disconnect.
+6. **Measurement bindings for control-panel readouts.** Specify how readouts subscribe to current values and present unavailable or stale readings.
+7. **Waiting for experiment conditions.** Specify how Steel waits for measurement or server conditions while the GUI stays responsive. Use hardware-free cases for timeout, stream loss, and uncertain mutations.
+8. **Managed scenario execution.** Support user-authored, repeatable sequences of ordered commands over the shared session. Keep measurement delivery in Rust and instrument and controller semantics in lab-server. Add contract coverage for the agreed behavior.
+9. **Additional server APIs and stabilization.** Prioritize compatibility gaps and decide which need first-class APIs and integration coverage.
 
 ## Deferred
 

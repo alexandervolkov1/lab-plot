@@ -4,6 +4,13 @@ Requires lab-server's `components` API with `parameter_set` support. Connect wit
 and wait for Ready before using these operations. They wait for the server reply;
 errors raise Steel errors, and there are no automatic mutation retries.
 
+The client treats every `components` request as potentially mutating, including
+discovery and snapshots. After a possible send, loss of a trustworthy reply
+raises `OutcomeUnknown`. This leaves the result of the operation uncertain.
+`NotSent` indicates that sending did not begin. An explicit error from the
+server reaches Steel with the original error code, including `runtime_timeout`
+or `outcome_unknown` if returned by the server.
+
 | Function | Arguments |
 | --- | --- |
 | `lab/component-types` | none |
@@ -25,8 +32,8 @@ The client contains no switch on concrete component types.
 snapshot response. It keeps no local configuration copy. Integer (including i64
 values beyond exact f64 precision), finite Float, Boolean and Choice strings retain
 their JSON types; unsupported values are rejected locally. The server validates the
-parameter name, type, range and cross-parameter constraints atomically. Errors raise
-Steel errors and leave the configuration/revision unchanged. Success increments the
+parameter name, type, range and cross-parameter constraints atomically. A server
+validation error leaves the configuration and revision unchanged. Success increments the
 revision once and preserves all other fields and subscriptions. A running EMA keeps
 its state when tau changes. PID retuning requires leaving Auto first; no operation
 implicitly enables Auto or writes physical output.

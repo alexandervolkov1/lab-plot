@@ -13,9 +13,12 @@
 //! A termination-only reserve of at most 130 events preserves final request
 //! results. Keep draining `try_recv` through `ClientEvent::Stopped`.
 //!
-//! A `set` or `invoke_action` rejected locally or reported as
-//! [`RequestFailure::NotSent`] cannot execute. Once sent, either operation
-//! without a reliable reply yields `OutcomeUnknown`.
+//! A request rejected locally or reported as [`RequestFailure::NotSent`]
+//! cannot execute. After a possible send, a missing or untrustworthy reply
+//! yields [`RequestFailure::OutcomeUnknown`] for `set`, `invoke_action`, and
+//! every `components` request. The client treats all component commands as
+//! potentially mutating, including reads. Other requests yield
+//! [`RequestFailure::ResponseUnavailable`].
 //! Server errors remain explicit in [`ResponseData::Error`]: `runtime_timeout`
 //! means execution never started; `outcome_unknown` means it may have started.
 //! No request is retried. EOF never proves stream completeness.
@@ -60,6 +63,23 @@ pub enum Request {
     InvokeAction { key: String },
     Subscribe { keys: Vec<String> },
     Unsubscribe { keys: Vec<String> },
+}
+
+impl Request {
+    /// Classify missing replies after a possible send. Component commands are
+    /// opaque to the transport and can include server-side mutations.
+    pub(crate) fn missing_reply_failure(&self) -> RequestFailure {
+        match self {
+            Self::Set { .. } | Self::InvokeAction { .. } | Self::Components { .. } => {
+                RequestFailure::OutcomeUnknown
+            }
+            Self::Ping
+            | Self::Describe
+            | Self::Get { .. }
+            | Self::Subscribe { .. }
+            | Self::Unsubscribe { .. } => RequestFailure::ResponseUnavailable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

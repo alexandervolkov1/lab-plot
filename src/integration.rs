@@ -50,16 +50,11 @@ struct Bridge {
 }
 struct Awaiting {
     reply: mpsc::SyncSender<Result<ResponseData, String>>,
-    mutation: bool,
+    missing_reply: RequestFailure,
 }
 impl Awaiting {
     fn unavailable(&self, reason: &str) -> String {
-        let failure = if self.mutation {
-            "OutcomeUnknown"
-        } else {
-            "ResponseUnavailable"
-        };
-        format!("{failure}: {reason}; no automatic retry")
+        format!("{:?}: {reason}; no automatic retry", self.missing_reply)
     }
 }
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -143,10 +138,7 @@ impl ControlSender {
     /// waiter insertion share update's lock: even an immediate reply cannot race.
     /// The bounded wait below holds no mutex and does no network I/O.
     pub fn request_wait(&self, request: Request) -> Result<ResponseData, String> {
-        let mutation = matches!(
-            request,
-            Request::Set { .. } | Request::InvokeAction { .. } | Request::Components { .. }
-        );
+        let missing_reply = request.missing_reply_failure();
         let (tx, rx) = mpsc::sync_channel(1);
         let (key, timeout) = {
             let mut bridge = lock(&self.shared);
@@ -167,7 +159,7 @@ impl ControlSender {
                 key,
                 Awaiting {
                     reply: tx,
-                    mutation,
+                    missing_reply,
                 },
             );
             (key, bridge.wait_timeout)
@@ -183,16 +175,7 @@ impl ControlSender {
                 }
                 let reason = "response delivery deadline expired or application closed";
                 Err(waiter.map_or_else(
-                    || {
-                        format!(
-                            "{}: {reason}",
-                            if mutation {
-                                "OutcomeUnknown"
-                            } else {
-                                "ResponseUnavailable"
-                            }
-                        )
-                    },
+                    || format!("{missing_reply:?}: {reason}"),
                     |w| w.unavailable(reason),
                 ))
             }
@@ -564,8 +547,11 @@ mod tests {
             thread::spawn(move || tx.request_wait(Request::InvokeAction { key: "a".into() }));
         seen_rx.recv_timeout(WAIT).unwrap();
         let tx = c.sender();
-        let second =
-            thread::spawn(move || tx.request_wait(Request::InvokeAction { key: "b".into() }));
+        let second = thread::spawn(move || {
+            tx.request_wait(Request::Components {
+                command: serde_json::json!({"action":"save"}),
+            })
+        });
         until(&mut c, &mut p, |c| lock(&c.shared).waiting.len() == 2);
         c.begin_close();
         until(&mut c, &mut p, Integration::is_closed);
@@ -595,9 +581,8 @@ mod tests {
         lock(&c.shared).wait_timeout = Duration::from_millis(100);
         let tx = c.sender();
         let task = thread::spawn(move || {
-            tx.request_wait(Request::Set {
-                key: "a".into(),
-                value: ScalarValue::Integer(1),
+            tx.request_wait(Request::Components {
+                command: serde_json::json!({"action":"list"}),
             })
         });
         seen_rx.recv_timeout(WAIT).unwrap();
@@ -609,27 +594,35 @@ mod tests {
     }
     #[test]
     fn dropping_integration_wakes_waiters_without_gui_delivery() {
-        let (seen_tx, seen_rx) = mpsc::channel();
-        let (address, server) = mock(move |mut s| {
-            hello(&mut s);
-            read(&mut s);
-            seen_tx.send(()).unwrap();
-            until_closed(&mut s);
-        });
-        let mut c = Integration::default();
-        let mut p = PlotState::default();
-        c.sender().connect(address).unwrap();
-        until(&mut c, &mut p, |c| c.phase() == Phase::Ready);
-        let tx = c.sender();
-        let task = thread::spawn(move || tx.request_wait(Request::Get { key: "a".into() }));
-        seen_rx.recv_timeout(WAIT).unwrap();
-        drop(c);
-        assert!(
-            task.join()
-                .unwrap()
-                .unwrap_err()
-                .contains("ResponseUnavailable")
-        );
-        server.join().unwrap();
+        for (request, failure) in [
+            (Request::Get { key: "a".into() }, "ResponseUnavailable"),
+            (
+                Request::Components {
+                    command: serde_json::json!({"action":"save"}),
+                },
+                "OutcomeUnknown",
+            ),
+        ] {
+            let (seen_tx, seen_rx) = mpsc::channel();
+            let (address, server) = mock(move |mut s| {
+                hello(&mut s);
+                read(&mut s);
+                seen_tx.send(()).unwrap();
+                until_closed(&mut s);
+            });
+            let mut c = Integration::default();
+            let mut p = PlotState::default();
+            c.sender().connect(address).unwrap();
+            until(&mut c, &mut p, |c| c.phase() == Phase::Ready);
+            let tx = c.sender();
+            let task = thread::spawn(move || tx.request_wait(request));
+            seen_rx.recv_timeout(WAIT).unwrap();
+            drop(c);
+            assert_eq!(
+                task.join().unwrap().unwrap_err(),
+                format!("{failure}: application closed; no automatic retry")
+            );
+            server.join().unwrap();
+        }
     }
 }

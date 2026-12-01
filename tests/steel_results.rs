@@ -370,6 +370,83 @@ fn parameter_set_sends_one_request_and_preserves_scalar_types_over_tcp_and_ws() 
 }
 
 #[test]
+fn unresolved_component_replies_reach_steel_with_worker_uncertainty() {
+    let mut c = Integration::default();
+    let mut p = PlotState::default();
+    let steel = SteelWorker::new(c.sender());
+    for (ws, incompatible, source, command) in [
+        (
+            false,
+            false,
+            r#"(lab/component! "{\"action\":\"save\"}")"#,
+            json!({"action":"save"}),
+        ),
+        (
+            true,
+            false,
+            r#"(lab/parameter-set! "loop" "setpoint" 35.0)"#,
+            json!({"action":"parameter_set","name":"loop","parameter":"setpoint","value":35.0}),
+        ),
+        (false, true, "(lab/components)", json!({"action":"list"})),
+    ] {
+        let (endpoint, task) = server(ws, move |mut peer| {
+            peer.hello();
+            assert_eq!(
+                peer.read(),
+                json!({"id":2,"op":"components","command":command})
+            );
+            if incompatible {
+                // A plain ACK lacks the component result data.
+                peer.send(json!({"id":2,"status":"ok"}));
+            } else {
+                match &mut peer {
+                    Peer::Tcp(s) => s.get_mut().shutdown(std::net::Shutdown::Write).unwrap(),
+                    Peer::Ws(s) => s.close(None).unwrap(),
+                }
+            }
+            peer.until_closed();
+        });
+        c.sender().connect_endpoint(endpoint).unwrap();
+        pump(&mut c, &mut p, |c| c.phase() == Phase::Ready);
+        let error = result(&mut c, &mut p, steel.eval(source.into())).unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "OutcomeUnknown: connection {}; request 2",
+                c.connection
+            )),
+            "{error}"
+        );
+        pump(&mut c, &mut p, |c| c.phase() == Phase::Stopped);
+        if incompatible {
+            assert!(
+                c.reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("response does not match request")
+            );
+        }
+        let mut entries = c
+            .journal
+            .iter()
+            .filter(|entry| entry.connection == c.connection && entry.request_id() == Some(2));
+        assert!(matches!(
+            entries.next().unwrap().result,
+            JournalResult::RequestFailed {
+                id: 2,
+                failure: RequestFailure::OutcomeUnknown
+            }
+        ));
+        assert!(entries.next().is_none());
+        task.join().unwrap();
+        assert!(
+            result(&mut c, &mut p, steel.eval(source.into()))
+                .unwrap_err()
+                .contains("NotSent")
+        );
+    }
+}
+
+#[test]
 fn slow_server_does_not_block_gui_and_replies_are_matched_out_of_order() {
     for ws in [false, true] {
         let mut c = Integration::default();

@@ -37,7 +37,8 @@
 //! connect!/disconnect! still return #true on command admission, not completion.
 //! Observe lab/status for Ready/Stopped. No extra connection or automatic retry.
 //! The delivery deadline is 2 * client request timeout + 5 s (35 s by default).
-//! On expiry, mutations raise OutcomeUnknown, reads raise ResponseUnavailable.
+//! On expiry, set!, invoke-action!, and all component requests (including reads)
+//! raise OutcomeUnknown. Other requests raise ResponseUnavailable.
 //! The GUI retains the last 200 results/errors and counts evicted entries.
 //! `outcome_unknown`/`OutcomeUnknown` must never be interpreted as non-execution.
 //! `(lab/set! "enabled" #t)` / `#f` send Boolean without numeric conversion.

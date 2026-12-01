@@ -97,9 +97,9 @@ pub enum ClientState {
 pub enum RequestFailure {
     /// No write of this request was attempted; execution is impossible.
     NotSent,
-    /// A set or action may have reached the server. Do not retry automatically.
+    /// A potentially mutating request may have reached the server. Do not retry automatically.
     OutcomeUnknown,
-    /// A non-mutating request was sent but no trustworthy response was received.
+    /// A non-mutating request may have been sent, without a trustworthy response.
     ResponseUnavailable,
 }
 
@@ -469,13 +469,12 @@ impl Worker {
             }
             let failure = if !pending.attempted {
                 RequestFailure::NotSent
-            } else if matches!(
-                pending.command.request,
-                Some(Request::Set { .. } | Request::InvokeAction { .. })
-            ) {
-                RequestFailure::OutcomeUnknown
             } else {
-                RequestFailure::ResponseUnavailable
+                pending
+                    .command
+                    .request
+                    .expect("application request")
+                    .missing_reply_failure()
             };
             shared.terminal.push_back(ClientEvent::RequestFailed {
                 id: pending.command.id,
@@ -521,11 +520,14 @@ fn matches_request(request: &Request, response: &ResponseData) -> bool {
 mod tests {
     use super::*;
 
-    fn worker() -> Worker {
-        let request = Request::Set {
+    fn set_request() -> Request {
+        Request::Set {
             key: "p".into(),
             value: ScalarValue::Integer(1),
-        };
+        }
+    }
+
+    fn worker(request: Request) -> Worker {
         Worker {
             shared: Arc::new(Mutex::new(Shared {
                 state: ClientState::Ready,
@@ -556,40 +558,54 @@ mod tests {
         panic: bool,
     }
     #[test]
-    fn action_write_attempts_and_unwind_preserve_uncertainty() {
-        for mode in ["unsent", "blocked", "partial", "error", "panic"] {
-            let mut worker = worker();
-            let request = Request::InvokeAction {
-                key: "furnace1/apply".into(),
-            };
-            let command = &mut worker.pending.get_mut(&2).unwrap().command;
-            command.frame = encode_request(2, &request).unwrap();
-            command.request = Some(request);
-            let mut writer = Writer {
-                result: match mode {
-                    "blocked" => Err(io::ErrorKind::WouldBlock.into()),
-                    "error" => Err(io::ErrorKind::BrokenPipe.into()),
-                    _ => Ok(3),
+    fn write_attempts_and_unwind_preserve_uncertainty_by_request_kind() {
+        for (request, missing_reply) in [
+            (
+                Request::InvokeAction {
+                    key: "furnace1/apply".into(),
                 },
-                bytes: vec![],
-                panic: mode == "panic",
-            };
-            if mode != "unsent" {
-                let _ = catch_unwind(AssertUnwindSafe(|| worker.write_pending(&mut writer)));
-            }
-            worker.finish(StopReason::Shutdown);
-            assert_eq!(
-                lock(&worker.shared).terminal[0],
-                ClientEvent::RequestFailed {
-                    id: 2,
-                    failure: if matches!(mode, "unsent" | "blocked") {
-                        RequestFailure::NotSent
-                    } else {
-                        RequestFailure::OutcomeUnknown
+                RequestFailure::OutcomeUnknown,
+            ),
+            (
+                Request::Components {
+                    command: serde_json::json!({"action":"list"}),
+                },
+                RequestFailure::OutcomeUnknown,
+            ),
+            (Request::Ping, RequestFailure::ResponseUnavailable),
+        ] {
+            for mode in ["unsent", "blocked", "partial", "error", "panic"] {
+                let mut worker = worker(request.clone());
+                let mut writer = Writer {
+                    result: match mode {
+                        "blocked" => Err(io::ErrorKind::WouldBlock.into()),
+                        "error" => Err(io::ErrorKind::BrokenPipe.into()),
+                        _ => Ok(3),
                     },
+                    bytes: vec![],
+                    panic: mode == "panic",
+                };
+                if mode != "unsent" {
+                    let _ = catch_unwind(AssertUnwindSafe(|| worker.write_pending(&mut writer)));
                 }
-            );
-            assert_eq!(lock(&worker.shared).terminal.len(), 2);
+                if mode == "partial" {
+                    assert_eq!(worker.writing, Some((2, 3)));
+                }
+                worker.finish(StopReason::Shutdown);
+                assert_eq!(
+                    lock(&worker.shared).terminal[0],
+                    ClientEvent::RequestFailed {
+                        id: 2,
+                        failure: if matches!(mode, "unsent" | "blocked") {
+                            RequestFailure::NotSent
+                        } else {
+                            missing_reply
+                        },
+                    },
+                    "{request:?}, {mode}"
+                );
+                assert_eq!(lock(&worker.shared).terminal.len(), 2);
+            }
         }
     }
 
@@ -638,7 +654,7 @@ mod tests {
     }
     #[test]
     fn partial_writes_and_backpressure_preserve_frame_and_uncertainty() {
-        let mut worker = worker();
+        let mut worker = worker(set_request());
         let expected = worker.pending[&2].command.frame.clone();
         let mut writer = Writer {
             result: Err(io::ErrorKind::WouldBlock.into()),
@@ -678,7 +694,7 @@ mod tests {
             ),
             (Ok(1), true, StopReason::WorkerStopped),
         ] {
-            let mut worker = worker();
+            let mut worker = worker(set_request());
             let mut writer = Writer {
                 result,
                 bytes: vec![],
@@ -700,7 +716,7 @@ mod tests {
     }
     #[test]
     fn id_exhaustion_and_encode_rejection_never_enqueue_or_wrap() {
-        let worker = worker();
+        let worker = worker(set_request());
         lock(&worker.shared).next_id = Some(u64::MAX);
         let sender = ClientSender {
             shared: worker.shared.clone(),
