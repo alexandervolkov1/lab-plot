@@ -20,9 +20,11 @@ mod highlight;
 mod indent;
 mod results;
 mod scenario;
+pub(crate) mod scenario_control;
 mod worker;
 
 use files::{SaveError, ScriptFile};
+use scenario_control::{ScenarioControl, ScenarioSnapshot};
 
 const MAX_COMMAND_HISTORY: usize = 200;
 const MAX_HIDDEN_HISTORY: usize = 200;
@@ -158,6 +160,7 @@ pub struct Repl {
     reset_script_cursor: bool,
     busy: bool,
     scenario_running: Arc<AtomicBool>,
+    scenario_control: ScenarioControl,
     request_tx: Option<SyncSender<EvalRequest>>,
     wake: SyncSender<()>,
     response_rx: Receiver<EvalResponse>,
@@ -191,6 +194,8 @@ impl Repl {
 
         let scenario_running = Arc::new(AtomicBool::new(false));
         let activity = scenario_running.clone();
+        let scenario_control = ScenarioControl::default();
+        let worker_control = scenario_control.clone();
         thread::spawn(move || {
             worker::run(
                 preload_scripts,
@@ -199,7 +204,7 @@ impl Repl {
                 notifications,
                 response_tx,
                 measurements,
-                &activity,
+                (&activity, worker_control),
             );
         });
 
@@ -219,6 +224,7 @@ impl Repl {
             reset_script_cursor: false,
             busy,
             scenario_running,
+            scenario_control,
             request_tx: Some(request_tx),
             wake,
             response_rx,
@@ -278,6 +284,18 @@ impl Repl {
     /// Whether an interactive request occupies the GUI admission slot.
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    pub(crate) fn scenario_view(&self) -> (Arc<ScenarioSnapshot>, bool) {
+        self.scenario_control.view()
+    }
+
+    pub(crate) fn request_scenario_cancel(&self, id: u64) -> bool {
+        if self.request_tx.is_none() || !self.scenario_control.request_cancel(id) {
+            return false;
+        }
+        let _ = self.wake.try_send(());
+        true
     }
 
     pub fn take_callback_completion(&mut self) -> Option<CallbackCompletion> {

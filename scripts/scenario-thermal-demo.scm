@@ -1,6 +1,7 @@
 ;; Start lab-server with examples/virtual-plant.toml. Connect and put the
 ;; virtual loop in Auto explicitly before pressing Start.
 (define thermal-sample "furnace1/sample_temperature")
+(define thermal-power "furnace1/power")
 
 (define (thermal-experiment!)
   (lab/parameter-set! "loop" "setpoint" 35.0)
@@ -20,13 +21,17 @@
         (list "temperature wait failed" (cadr reading)))))
 
 (define (thermal-start!)
-  (lab/subscribe! (list thermal-sample))
+  (lab/subscribe! (list thermal-sample thermal-power))
   (scenario/start! thermal-experiment!))
 
 (plot/add! "Virtual sample" "degC")
 (plot/bind! "Virtual sample" thermal-sample)
 (ui/panel-add! "thermal-scenario" "Virtual thermal scenario")
 (ui/button-add! "thermal-scenario" "start" "Start" thermal-start!)
-(ui/button-add! "thermal-scenario" "status" "Status" scenario/status)
-(ui/button-add! "thermal-scenario" "cancel" "Cancel" scenario/cancel!)
+(ui/readout-add! "thermal-scenario" "sample" "Sample temperature" "")
+(ui/bind! "thermal-scenario" "sample" thermal-sample 5000)
+(ui/set-format! "thermal-scenario" "sample" "fixed" 2)
+(ui/readout-add! "thermal-scenario" "power" "Power" "")
+(ui/bind! "thermal-scenario" "power" thermal-power 5000)
+(ui/set-format! "thermal-scenario" "power" "fixed" 1)
 (ui/show!)

@@ -74,6 +74,12 @@ pub struct MeasurementSnapshot {
     pub current: Option<CurrentMeasurement>,
 }
 
+pub enum IndicatorMeasurements {
+    Disconnected,
+    StreamError(String),
+    Ready(BTreeMap<String, Option<CurrentMeasurement>>),
+}
+
 struct MeasurementView<'a>(MutexGuard<'a, Bridge>);
 
 impl Deref for MeasurementView<'_> {
@@ -344,6 +350,39 @@ impl Integration {
     /// Short-lived read access. Release this view before calling the bridge again.
     pub fn measurements(&self) -> impl Deref<Target = MeasurementStore> + '_ {
         MeasurementView(lock(&self.shared))
+    }
+
+    /// Ephemeral GUI snapshot. A present key is a confirmed subscription,
+    /// including when its first observation has yet to arrive.
+    pub fn indicator_measurements(&self) -> IndicatorMeasurements {
+        let keys: BTreeSet<_> = self
+            .controls
+            .panels
+            .iter()
+            .flat_map(|panel| &panel.controls)
+            .filter_map(|control| control.binding.as_ref().map(|binding| binding.key.as_str()))
+            .collect();
+        let bridge = lock(&self.shared);
+        if let Some(error) = &bridge.stream_error {
+            return IndicatorMeasurements::StreamError(error.clone());
+        }
+        if bridge.closing || bridge.phase != Phase::Ready {
+            return IndicatorMeasurements::Disconnected;
+        }
+        match bridge.sender.as_ref().map(ClientSender::state) {
+            Some(ClientState::Ready) => (),
+            Some(ClientState::Stopped(reason)) if reason != StopReason::Shutdown => {
+                drop(bridge);
+                return IndicatorMeasurements::StreamError(format!("{reason:?}"));
+            }
+            _ => return IndicatorMeasurements::Disconnected,
+        }
+        IndicatorMeasurements::Ready(
+            keys.into_iter()
+                .filter(|key| bridge.periods.contains_key(*key))
+                .map(|key| (key.to_owned(), bridge.measurements.get(key).cloned()))
+                .collect(),
+        )
     }
     fn record(&mut self, result: JournalResult) {
         if self.journal.len() == JOURNAL_CAPACITY {

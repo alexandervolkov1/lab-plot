@@ -15,6 +15,7 @@ use steel::{SteelVal, steel_vm::engine::Engine};
 use super::{
     EvalRequest, EvalResponse, bounded_text, evaluate, results,
     scenario::{Next, Ready, Runtime},
+    scenario_control::ScenarioControl,
 };
 
 #[cfg(test)]
@@ -48,6 +49,7 @@ impl Scheduler {
                     Err(TryRecvError::Empty) => (),
                 }
             }
+            scenario.cancel_requested();
             let next = scenario.next(Instant::now());
             if let Next::Ready(ready) = next
                 && (self.pending.is_none() || self.prefer_scenario)
@@ -86,11 +88,11 @@ pub(super) fn run(
     notifications: Receiver<()>,
     responses: Sender<EvalResponse>,
     measurements: Option<ControlSender>,
-    scenario_running: &AtomicBool,
+    (scenario_running, scenario_control): (&AtomicBool, ScenarioControl),
 ) {
     let mut engine = Engine::new();
     let callbacks = SteelCallbacks::new(&mut engine);
-    let scenario = Runtime::with_measurements(&mut engine, measurements);
+    let scenario = Runtime::with_control(&mut engine, measurements, scenario_control);
     configure(&mut engine);
     for (index, path) in preload_scripts.iter().enumerate() {
         let result = preload(&mut engine, path);

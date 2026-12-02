@@ -133,7 +133,7 @@ fn check_plant(endpoint: Endpoint) {
         &mut app,
         r#"
         (define (field fields key) (cadr (assoc key fields)))
-        (lab/subscribe! '("furnace1/sample_temperature" "processing/loop/setpoint"))
+        (lab/subscribe! '("furnace1/sample_temperature" "furnace1/power" "processing/loop/setpoint"))
     "#,
     );
     eval(
@@ -173,25 +173,26 @@ fn check_plant(endpoint: Endpoint) {
     );
     assert!(eval(&mut app, "(scenario/status)").contains("\"measurement\""));
     let first = app.connection.measurements().get(KEY).unwrap().sequence;
-    let control = app.connection.controls.panels[0].controls[1]
-        .callback
-        .unwrap();
-    assert!(app.repl.invoke(control, CallbackArgs::None));
-    pump(&mut app, &|app| !app.repl.is_busy());
-    assert!(
-        app.connection.controls.panels[0].controls[1]
-            .feedback
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .contains("\"measurement\"")
-    );
+    use super::super::super::scenario_control::{ScenarioState, ScenarioWait};
+    assert!(matches!(
+        &app.repl.scenario_view().0.state,
+        ScenarioState::Waiting(ScenarioWait::Measurement { key, deadline })
+            if key == KEY && *deadline > Instant::now()
+    ));
     pump(&mut app, &|app| {
         app.connection
             .measurements()
             .get(KEY)
             .is_some_and(|entry| entry.sequence > first)
+    });
+    pump(&mut app, &|app| {
+        matches!(
+            app.connection.indicator_measurements(),
+            lab_plot::integration::IndicatorMeasurements::Ready(entries)
+                if entries[KEY].as_ref().is_some_and(|entry| entry.sequence > first)
+                    && entries["furnace1/power"].is_some()
+                    && !entries.contains_key("processing/loop/setpoint")
+        )
     });
     assert!(app.plots.series["Virtual sample"].points.len() >= 2);
     submit(&mut app.repl, "(set-box! permit #t) (+ 39 3)");

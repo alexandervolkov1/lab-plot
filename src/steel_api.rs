@@ -125,6 +125,15 @@ fn record(values: impl IntoIterator<Item = (&'static str, SteelVal)>) -> SteelVa
             .map(|(key, value)| list([string(key), value])),
     )
 }
+/// Read a Steel exact integer without truncation or Float coercion.
+pub fn exact_u64(value: SteelVal) -> Option<u64> {
+    match value {
+        SteelVal::IntV(number) => u64::try_from(number).ok(),
+        SteelVal::BigNum(number) => number.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
 /// Preserve the protocol scalar type, including signed integers outside the machine range.
 pub fn scalar(value: ScalarValue) -> SteelVal {
     match value {

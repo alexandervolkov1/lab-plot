@@ -9,7 +9,7 @@ use lab_plot::{
     tcp_client::{Reading, ScalarValue},
 };
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 mod control_panel_display;
 mod repl;
 #[cfg(test)]
@@ -139,12 +139,25 @@ impl LabPlot {
             );
         }
 
-        if let Some((id, args)) = control_panel_display::show(
-            ui.ctx(),
-            &mut self.connection.controls,
-            self.repl.is_busy(),
-        ) {
-            self.repl.invoke(id, args);
+        if self.connection.controls.visible {
+            use control_panel_display::{Action, View};
+            let measurements = self.connection.indicator_measurements();
+            let (scenario, pending) = self.repl.scenario_view();
+            let view = View {
+                busy: self.repl.is_busy(),
+                measurements: &measurements,
+                scenario: Some((&scenario, pending)),
+                now: Instant::now(),
+            };
+            match control_panel_display::show(ui.ctx(), &mut self.connection.controls, &view) {
+                Some(Action::Invoke(id, args)) => {
+                    self.repl.invoke(id, args);
+                }
+                Some(Action::Cancel(id)) => {
+                    self.repl.request_scenario_cancel(id);
+                }
+                None => (),
+            }
         }
     }
 

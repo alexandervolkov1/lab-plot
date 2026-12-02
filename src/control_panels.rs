@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CallbackId(pub(crate) u64);
@@ -45,6 +45,40 @@ pub enum ControlKind {
     },
     Toggle(bool),
     Readout(String),
+    Indicator {
+        value: bool,
+        colors: IndicatorColors,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndicatorColors {
+    pub when_true: [u8; 3],
+    pub when_false: [u8; 3],
+}
+
+impl Default for IndicatorColors {
+    fn default() -> Self {
+        Self {
+            when_true: [76, 175, 80],
+            when_false: [128, 128, 128],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasurementBinding {
+    pub key: String,
+    pub max_age: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadoutFormat {
+    #[default]
+    Auto,
+    Fixed(usize),
+    Scientific(usize),
+    Engineering(usize),
 }
 
 impl ControlKind {
@@ -71,7 +105,7 @@ impl ControlKind {
                     return Err(format!("Number must be finite and in [{min}, {max}]"));
                 }
             }
-            (Self::Toggle(_), ControlValue::Boolean(_))
+            (Self::Toggle(_) | Self::Indicator { .. }, ControlValue::Boolean(_))
             | (Self::Readout(_), ControlValue::Text(_)) => {}
             (Self::Button, _) => return Err("A button has no value".into()),
             _ => return Err("Value type does not match the control".into()),
@@ -85,7 +119,9 @@ impl ControlKind {
                 *value = n;
                 *draft = n;
             }
-            (Self::Toggle(value), ControlValue::Boolean(b)) => *value = b,
+            (Self::Toggle(value) | Self::Indicator { value, .. }, ControlValue::Boolean(b)) => {
+                *value = b;
+            }
             (Self::Readout(value), ControlValue::Text(text)) => *value = text,
             _ => unreachable!("value was validated"),
         }
@@ -100,6 +136,8 @@ pub struct Control {
     pub kind: ControlKind,
     pub callback: Option<CallbackId>,
     pub feedback: Option<Result<String, String>>,
+    pub binding: Option<MeasurementBinding>,
+    pub format: ReadoutFormat,
     pub(crate) explicit_revision: u64,
 }
 
@@ -117,6 +155,8 @@ impl Control {
             callback,
             enabled: true,
             feedback: None,
+            binding: None,
+            format: ReadoutFormat::default(),
             explicit_revision: 0,
         }
     }
@@ -182,6 +222,21 @@ pub(crate) enum PanelCommand {
         panel: String,
         control: String,
         enabled: bool,
+    },
+    SetBinding {
+        panel: String,
+        control: String,
+        binding: Option<MeasurementBinding>,
+    },
+    SetFormat {
+        panel: String,
+        control: String,
+        format: ReadoutFormat,
+    },
+    SetIndicatorColors {
+        panel: String,
+        control: String,
+        colors: IndicatorColors,
     },
     Show(bool),
 }
@@ -299,6 +354,29 @@ impl ControlPanels {
                 control,
                 enabled,
             } => self.control_mut(&panel, &control).enabled = enabled,
+            PanelCommand::SetBinding {
+                panel,
+                control,
+                binding,
+            } => self.control_mut(&panel, &control).binding = binding,
+            PanelCommand::SetFormat {
+                panel,
+                control,
+                format,
+            } => self.control_mut(&panel, &control).format = format,
+            PanelCommand::SetIndicatorColors {
+                panel,
+                control,
+                colors,
+            } => {
+                let ControlKind::Indicator {
+                    colors: current, ..
+                } = &mut self.control_mut(&panel, &control).kind
+                else {
+                    unreachable!("indicator colors were validated");
+                };
+                *current = colors;
+            }
             PanelCommand::Show(open) => self.visible = open,
         }
         Vec::new()

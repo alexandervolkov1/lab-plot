@@ -53,7 +53,7 @@ impl Latest {
             Limit::Immediate(
                 snapshot
                     .current
-                    .filter(|m| now.saturating_duration_since(m.received_at) <= max_age)
+                    .filter(|m| m.age_at(now) <= max_age)
                     .map(|m| m.sequence),
             )
         } else {
@@ -89,7 +89,7 @@ impl Latest {
             return Err(self.error("timeout"));
         }
         Ok(snapshot.current.filter(|m| {
-            now.saturating_duration_since(m.received_at) <= self.max_age
+            m.age_at(now) <= self.max_age
                 && match self.limit {
                     Limit::Timed => true,
                     Limit::Immediate(sequence) => sequence == Some(m.sequence),

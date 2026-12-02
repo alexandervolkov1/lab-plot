@@ -13,9 +13,15 @@ use steel::{
     },
 };
 
-use lab_plot::{integration::ControlSender, steel_api::scalar};
+use lab_plot::{
+    integration::ControlSender,
+    steel_api::{exact_u64, scalar},
+};
 
-use super::{bounded_text, results};
+use super::{
+    bounded_text, results,
+    scenario_control::{ScenarioControl, ScenarioSnapshot, ScenarioState, ScenarioWait},
+};
 
 mod latest;
 use latest::{Latest, Observation};
@@ -107,6 +113,9 @@ struct Registry {
     last_suspension: u64,
     measurements: Option<ControlSender>,
     in_predicate: bool,
+    control: ScenarioControl,
+    started_at: Option<Instant>,
+    finished_at: Option<Instant>,
 }
 
 thread_local! {
@@ -126,9 +135,18 @@ impl Runtime {
         Self::with_measurements(engine, None)
     }
 
+    #[cfg(test)]
     pub(super) fn with_measurements(
         engine: &mut Engine,
         measurements: Option<ControlSender>,
+    ) -> Self {
+        Self::with_control(engine, measurements, ScenarioControl::default())
+    }
+
+    pub(super) fn with_control(
+        engine: &mut Engine,
+        measurements: Option<ControlSender>,
+        control: ScenarioControl,
     ) -> Self {
         let mut native = BuiltInModule::new("scenario-runtime");
         native
@@ -174,6 +192,7 @@ impl Runtime {
             assert!(slot.borrow().is_none());
             *slot.borrow_mut() = Some(Registry {
                 measurements,
+                control,
                 ..Registry::default()
             });
         });
@@ -188,7 +207,8 @@ impl Runtime {
                 if success {
                     scheduled.committed = true;
                 } else {
-                    registry.state = State::Cancelled(scheduled.id);
+                    let id = scheduled.id;
+                    registry.set_state(State::Cancelled(id));
                 }
             }
             Ok(())
@@ -198,6 +218,16 @@ impl Runtime {
 
     pub(super) fn next(&self, now: Instant) -> Next {
         with_registry(|registry| Ok(registry.next(now))).expect("scenario runtime installed")
+    }
+
+    pub(super) fn cancel_requested(&self) {
+        with_registry(|registry| {
+            if let Some(id) = registry.control.pending_cancel() {
+                registry.cancel(Some(id));
+            }
+            Ok(())
+        })
+        .expect("scenario runtime installed");
     }
 
     pub(super) fn run(&self, engine: &mut Engine, ready: Ready, now: Instant) -> bool {
@@ -337,7 +367,7 @@ impl Runtime {
             Err(error) => State::Failed(running.id, bounded_text(&error.to_string())),
         };
         with_registry(|registry| {
-            registry.state = state;
+            registry.set_state(state);
             Ok(())
         })
         .expect("scenario runtime installed");
@@ -347,11 +377,64 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        let _ = cancel();
         REGISTRY.with(|slot| drop(slot.take()));
     }
 }
 
 impl Registry {
+    fn snapshot(&self) -> ScenarioSnapshot {
+        let (id, state) = match &self.state {
+            State::Idle => (None, ScenarioState::Idle),
+            State::Scheduled(s) => (Some(s.id), ScenarioState::Scheduled),
+            State::Running(r) => (Some(r.id), ScenarioState::Running),
+            State::Waiting(w) => {
+                let wait = match &w.suspension.condition {
+                    WaitCondition::Timer(deadline) => ScenarioWait::Timer(*deadline),
+                    WaitCondition::Latest(latest) => ScenarioWait::Measurement {
+                        key: latest.key.clone(),
+                        deadline: latest.deadline,
+                    },
+                };
+                (Some(w.id), ScenarioState::Waiting(wait))
+            }
+            State::Completed(id, result) => {
+                (Some(*id), ScenarioState::Completed(result.as_str().into()))
+            }
+            State::Failed(id, error) => (Some(*id), ScenarioState::Failed(error.as_str().into())),
+            State::Cancelled(id) => (Some(*id), ScenarioState::Cancelled),
+        };
+        ScenarioSnapshot {
+            id,
+            state,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+        }
+    }
+
+    fn set_state(&mut self, state: State) {
+        self.finished_at = matches!(
+            state,
+            State::Completed(..) | State::Failed(..) | State::Cancelled(..)
+        )
+        .then(Instant::now);
+        self.state = state;
+        self.control.publish(self.snapshot());
+    }
+
+    fn cancel(&mut self, target: Option<u64>) -> bool {
+        let id = match &self.state {
+            State::Scheduled(scheduled) => scheduled.id,
+            State::Waiting(waiting) => waiting.id,
+            _ => return false,
+        };
+        if target.is_some_and(|target| target != id) {
+            return false;
+        }
+        self.set_state(State::Cancelled(id));
+        true
+    }
+
     fn source(&self) -> &ControlSender {
         self.measurements
             .as_ref()
@@ -413,9 +496,22 @@ impl Registry {
         if self.latest(ready).is_none() && self.next(now) != Next::Ready(ready) {
             return None;
         }
-        let (id, root, slice) = match std::mem::take(&mut self.state) {
-            State::Scheduled(scheduled) => (scheduled.id, scheduled.thunk, Slice::Executing),
-            State::Waiting(waiting) => (waiting.id, waiting.continuation, Slice::Entering),
+        let id = match ready {
+            Ready::Start(id) | Ready::Resume { scenario: id, .. } => id,
+            Ready::Measure { .. } => unreachable!("a predicate cannot dispatch a continuation"),
+        };
+        if !self.control.begin_slice(ScenarioSnapshot {
+            id: Some(id),
+            state: ScenarioState::Running,
+            started_at: self.started_at,
+            finished_at: None,
+        }) {
+            self.cancel(Some(id));
+            return None;
+        }
+        let (root, slice) = match std::mem::take(&mut self.state) {
+            State::Scheduled(scheduled) => (scheduled.thunk, Slice::Executing),
+            State::Waiting(waiting) => (waiting.continuation, Slice::Entering),
             _ => unreachable!("only a scheduled start or a due timer can be dispatched"),
         };
         self.state = State::Running(Running {
@@ -488,25 +584,18 @@ fn schedule(thunk: SteelVal) -> Result<SteelVal, String> {
             return Err("A scenario is already active".into());
         }
         let id = allocate(&mut registry.last_scenario, "Scenario")?;
-        registry.state = State::Scheduled(Scheduled {
+        registry.started_at = Some(Instant::now());
+        registry.set_state(State::Scheduled(Scheduled {
             id,
             thunk: thunk.as_rooted(),
             committed: false,
-        });
+        }));
         Ok(integer(id))
     })
 }
 
 fn cancel() -> Result<bool, String> {
-    with_registry(|registry| {
-        let id = match &registry.state {
-            State::Scheduled(scheduled) => scheduled.id,
-            State::Waiting(waiting) => waiting.id,
-            _ => return Ok(false),
-        };
-        registry.state = State::Cancelled(id);
-        Ok(true)
-    })
+    with_registry(|registry| Ok(registry.cancel(None)))
 }
 
 fn integer(id: u64) -> SteelVal {
@@ -517,46 +606,25 @@ fn integer(id: u64) -> SteelVal {
 
 fn status() -> Result<SteelVal, String> {
     with_registry(|registry| {
-        let (id, state, wait, result, error) = match &registry.state {
-            State::Idle => (None, "idle", None, None, None),
-            State::Scheduled(s) => (Some(s.id), "scheduled", None, None, None),
-            State::Running(r) => (Some(r.id), "running", None, None, None),
-            State::Waiting(w) => (
-                Some(w.id),
-                "waiting",
-                Some(match &w.suspension.condition {
-                    WaitCondition::Timer(_) => "timer",
-                    WaitCondition::Latest(_) => "measurement",
-                }),
-                None,
-                None,
-            ),
-            State::Completed(id, result) => {
-                (Some(*id), "completed", None, Some(result.as_str()), None)
+        let (snapshot, _) = registry.control.view();
+        let (wait, key, result, error) = match &snapshot.state {
+            ScenarioState::Waiting(ScenarioWait::Timer(_)) => (Some("timer"), None, None, None),
+            ScenarioState::Waiting(ScenarioWait::Measurement { key, .. }) => {
+                (Some("measurement"), Some(key.as_str()), None, None)
             }
-            State::Failed(id, error) => (Some(*id), "failed", None, None, Some(error.as_str())),
-            State::Cancelled(id) => (Some(*id), "cancelled", None, None, None),
+            ScenarioState::Completed(result) => (None, None, Some(result.as_ref()), None),
+            ScenarioState::Failed(error) => (None, None, None, Some(error.as_ref())),
+            _ => (None, None, None, None),
         };
         let list = |values: Vec<_>| SteelVal::ListV(values.into_iter().collect());
         let absent = || list(vec![]);
         let text = |value: &str| SteelVal::StringV(value.to_owned().into());
-        let wait_key = match &registry.state {
-            State::Waiting(Waiting {
-                suspension:
-                    Suspension {
-                        condition: WaitCondition::Latest(latest),
-                        ..
-                    },
-                ..
-            }) => text(&latest.key),
-            _ => absent(),
-        };
         Ok(list(
             [
-                ("id", id.map(integer).unwrap_or_else(absent)),
-                ("state", text(state)),
+                ("id", snapshot.id.map(integer).unwrap_or_else(absent)),
+                ("state", text(&snapshot.state.label().to_ascii_lowercase())),
                 ("wait_kind", wait.map(text).unwrap_or_else(absent)),
-                ("wait_key", wait_key),
+                ("wait_key", key.map(text).unwrap_or_else(absent)),
                 ("result", result.map(text).unwrap_or_else(absent)),
                 ("error", error.map(text).unwrap_or_else(absent)),
             ]
@@ -604,12 +672,7 @@ fn prepare_wait(milliseconds: SteelVal) -> Result<(), String> {
 }
 
 fn duration(milliseconds: SteelVal) -> Option<Duration> {
-    match milliseconds {
-        SteelVal::IntV(number) => u64::try_from(number).ok(),
-        SteelVal::BigNum(number) => number.to_string().parse().ok(),
-        _ => None,
-    }
-    .map(Duration::from_millis)
+    exact_u64(milliseconds).map(Duration::from_millis)
 }
 
 fn prepare_measurement(

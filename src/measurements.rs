@@ -18,7 +18,11 @@ pub struct CurrentMeasurement {
 impl CurrentMeasurement {
     /// Time since local acceptance. This excludes any time spent in the queue.
     pub fn age(&self) -> Duration {
-        self.received_at.elapsed()
+        self.age_at(Instant::now())
+    }
+
+    pub fn age_at(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.received_at)
     }
 }
 

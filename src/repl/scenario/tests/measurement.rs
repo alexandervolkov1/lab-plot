@@ -1,9 +1,11 @@
 use std::{sync::mpsc, thread};
 
 use lab_plot::{
-    integration::{Integration, Phase},
+    integration::{IndicatorMeasurements, Integration, Phase},
     plots::PlotState,
-    tcp_client::{ClientOptions, Request},
+    steel_api::register_ui_functions,
+    steel_callbacks::SteelCallbacks,
+    tcp_client::{ClientOptions, Reading, Request, ScalarValue},
 };
 use serde_json::{Value, json};
 
@@ -123,7 +125,12 @@ impl Wire {
         };
         let id = sender.request(request).unwrap();
         self.tx.send(Peer::Ack(op, ack)).unwrap();
-        self.pump(|c| c.journal.iter().any(|entry| entry.request_id() == Some(id)));
+        let connection = self.conn.connection;
+        self.pump(|c| {
+            c.journal
+                .iter()
+                .any(|entry| entry.connection == connection && entry.request_id() == Some(id))
+        });
     }
 
     fn publish(&mut self, frames: Vec<Value>) {
@@ -420,10 +427,22 @@ fn stop_is_visible_before_gui_drains_terminal_events() {
         });
         wire.subscription(true);
         let mut f = wire.fixture();
+        let _callbacks = SteelCallbacks::new(&mut f.engine);
+        register_ui_functions(&mut f.engine, wire.conn.sender());
+        f.eval(
+            r#"
+            (ui/panel-add! "p" "Panel")
+            (ui/readout-add! "p" "readout" "Signal" "")
+            (ui/bind! "p" "readout" "x" 10000)
+        "#,
+        )
+        .unwrap();
         f.eval(r#"(scenario/start! (lambda () (scenario/wait-until! "x" number? 10000 20000)))"#)
             .unwrap();
         f.step();
         wire.value(json!(7), 0);
+        assert!(matches!(wire.conn.indicator_measurements(),
+            IndicatorMeasurements::Ready(entries) if entries["x"].is_some()));
         f.step();
         match event {
             Some(error) => wire
@@ -446,10 +465,82 @@ fn stop_is_visible_before_gui_drains_terminal_events() {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(wire.conn.phase(), Phase::Ready);
+        assert!(matches!(wire.conn.indicator_measurements(),
+            IndicatorMeasurements::StreamError(error) if error.contains(reason)));
         f.step();
         assert!(f.field("error").contains(reason), "{}", f.field("error"));
         wire.finish();
     }
+}
+
+#[test]
+fn live_binding_follows_confirmed_subscription_periods_and_recovers() {
+    let mut wire = Wire::new(ClientOptions::default());
+    let mut f = wire.fixture();
+    let _callbacks = SteelCallbacks::new(&mut f.engine);
+    register_ui_functions(&mut f.engine, wire.conn.sender());
+    f.eval(include_str!("../../../../scripts/live-indicators-demo.scm"))
+        .unwrap();
+    f.eval(r#"(live-indicators-bind-alarm! "x")"#).unwrap();
+    wire.pump(|c| c.controls.visible);
+    let sample = |conn: &Integration| {
+        let IndicatorMeasurements::Ready(mut entries) = conn.indicator_measurements() else {
+            panic!("expected a Ready stream");
+        };
+        assert!(entries.len() <= 1);
+        entries.remove("x")
+    };
+    assert!(sample(&wire.conn).is_none());
+    // The peer expects the first wire request to be this explicit subscription.
+    wire.subscription(true);
+    assert!(matches!(sample(&wire.conn), Some(None)));
+    wire.value(json!(false), 9);
+    let first = sample(&wire.conn).unwrap().unwrap();
+    assert!(matches!(
+        first.measurement.reading,
+        Reading::Value {
+            value: ScalarValue::Boolean(false),
+            ..
+        }
+    ));
+    wire.publish(vec![read_error()]);
+    assert!(
+        matches!(&sample(&wire.conn).unwrap().unwrap().measurement.reading,
+        Reading::Error(error) if error == "sensor offline")
+    );
+    wire.value(json!(true), 7);
+    let recovered = sample(&wire.conn).unwrap().unwrap();
+    assert_eq!(recovered.connection, first.connection);
+    assert!(recovered.sequence > first.sequence);
+    assert!(matches!(
+        recovered.measurement.reading,
+        Reading::Value {
+            value: ScalarValue::Boolean(true),
+            ..
+        }
+    ));
+    wire.subscription(false);
+    assert!(sample(&wire.conn).is_none());
+    wire.subscription(true);
+    assert!(matches!(sample(&wire.conn), Some(None)));
+    wire.value(json!(false), 6);
+    wire.conn.sender().disconnect().unwrap();
+    assert!(matches!(
+        wire.conn.indicator_measurements(),
+        IndicatorMeasurements::Disconnected
+    ));
+    let mut wire = wire.reconnect();
+    assert!(sample(&wire.conn).is_none());
+    wire.subscription(true);
+    assert!(matches!(sample(&wire.conn), Some(None)));
+    wire.value(json!(true), 2);
+    let current = sample(&wire.conn).unwrap().unwrap();
+    assert_ne!(current.connection, first.connection);
+    assert!(current.sequence > recovered.sequence);
+    assert_eq!(current.measurement.completed_at_unix_ms, 2);
+    f.eval(r#"(ui/unbind! "live-demo" "alarm")"#).unwrap();
+    wire.pump(|c| sample(c).is_none());
+    wire.finish();
 }
 
 #[test]
@@ -546,7 +637,14 @@ fn cancellation_timeout_and_failure_release_measurement_predicate_roots() {
         match action {
             "cancel" => {
                 no_work(&f);
-                assert_eq!(f.eval("(scenario/cancel!)").unwrap(), SteelVal::BoolV(true));
+                with_registry(|registry| {
+                    let id = registry.control.view().0.id.unwrap();
+                    assert!(registry.control.request_cancel(id));
+                    Ok(())
+                })
+                .unwrap();
+                f.runtime.cancel_requested();
+                assert_eq!(f.field("state"), "cancelled");
             }
             "timeout" => {
                 no_work(&f);

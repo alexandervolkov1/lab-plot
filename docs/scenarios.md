@@ -43,6 +43,23 @@ new start. The most recent terminal state and its text, capped at 16 KiB, remain
 visible until a new start. Automatic slices leave REPL and callback responses
 to the interactive requests that produced them.
 
+## Controls
+
+The system block in Controls shows the scenario ID, state, elapsed time,
+and any wait kind, signal key or remaining duration. A terminal result or
+error is shown when present. Elapsed time starts at scheduling and freezes
+when the scenario reaches a terminal state. The GUI reads the worker's
+latest Rust snapshot even while Steel is occupied. The block is outside
+the user panel list returned by `ui/panels`.
+
+**Cancel scenario** posts a request for the displayed scenario ID.
+**Cancellation requested** means the worker still has to reach a cooperative
+boundary. **Cancelled** confirms that it released the scheduled start or
+parked continuation. A slice already running can finish before the request
+takes effect, in which case its completion or failure is preserved. A
+request for an earlier ID cannot cancel a later scenario. The button leaves
+REPL history, server commands, subscriptions and already executed effects intact.
+
 ## Example
 
 ```scheme
@@ -162,12 +179,12 @@ virtual server.
 
 Load [scenario-thermal-demo.scm](../scripts/scenario-thermal-demo.scm) with
 the editor or `--preload-script`. Loading creates the bound curve and the
-Controls panel. **Start** subscribes to sample temperature and schedules the
+Controls panel. **Start** subscribes to sample temperature and power and schedules the
 experiment. It sets `35 °C`, waits up to two minutes for `22 °C`, holds for
-five seconds and sets `25 °C`. **Status** shows progress and the caught
-wait error or measured result. **Cancel** drops the pending wait and
-preserves the last acknowledged configuration. Auto activation remains a
-separate operator command.
+five seconds and sets `25 °C`. The bound readouts show sample temperature and
+power. The system block shows progress and the caught wait error or measured
+result. **Cancel scenario** drops the pending wait and preserves the last
+acknowledged configuration. Auto activation remains a separate operator command.
 
 The opt-in integration test starts its own virtual-only lab-server processes
 on ephemeral ports and drives a minimized headless application over TCP and

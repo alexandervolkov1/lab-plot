@@ -241,6 +241,114 @@ mod tests {
     }
 
     #[test]
+    fn live_controls_validate_and_commit_settings_in_fifo_order() {
+        let mut f = Fixture::new();
+        f.eval(
+            r##"
+            (ui/panel-add! "p" "Panel")
+            (ui/indicator-add! "p" "lamp" "Lamp" #f)
+            (ui/readout-add! "p" "text" "Text" "manual")
+            (ui/button-add! "p" "button" "Button" (lambda () 0))
+            (ui/number-add! "p" "number" "Number" 1 0 2 1 (lambda (x) x))
+            (ui/toggle-add! "p" "toggle" "Toggle" #f (lambda (x) x))
+            (ui/set-indicator-colors! "p" "lamp" "#ff0000" "#606060")
+            (ui/bind! "p" "lamp" "first" 1)
+            (ui/bind! "p" "lamp" "second" 18446744073709551615)
+            (ui/set-value! "p" "lamp" #t)
+            (ui/bind! "p" "text" "number" 5000)
+            (ui/set-value! "p" "text" "new manual")
+            (ui/set-format! "p" "text" "engineering" 15)
+        "##,
+        )
+        .unwrap();
+        f.update();
+        let lamp = f.bridge.controls.control("p", "lamp").unwrap();
+        assert!(lamp.callback.is_none());
+        assert!(
+            matches!(lamp.kind, ControlKind::Indicator { value: true, colors } if
+            colors.when_true == [255, 0, 0] && colors.when_false == [96; 3])
+        );
+        assert_eq!(lamp.binding.as_ref().unwrap().key, "second");
+        assert_eq!(
+            lamp.binding.as_ref().unwrap().max_age.as_millis(),
+            u64::MAX as u128
+        );
+        for invalid in [
+            r#"(ui/indicator-add! "p" "lamp" "Lamp" 1)"#,
+            r#"(ui/set-value! "p" "lamp" 0)"#,
+            r#"(ui/bind! "p" "lamp" "" 1)"#,
+            r#"(ui/bind! "p" "lamp" "second" 0)"#,
+            r#"(ui/bind! "p" "lamp" "second" -1)"#,
+            r#"(ui/bind! "p" "lamp" "second" 1.0)"#,
+            r#"(ui/bind! "p" "lamp" "second" 18446744073709551616)"#,
+            r#"(ui/bind! "p" "button" "key" 1)"#,
+            r#"(ui/bind! "p" "number" "key" 1)"#,
+            r#"(ui/bind! "p" "toggle" "key" 1)"#,
+            r#"(ui/unbind! "p" "button")"#,
+            r#"(ui/set-format! "p" "lamp" "fixed" 1)"#,
+            r#"(ui/set-format! "p" "text" "custom" 0)"#,
+            r#"(ui/set-format! "p" "text" "auto" 16)"#,
+            r#"(ui/set-format! "p" "text" "fixed" 1.0)"#,
+            r##"(ui/set-indicator-colors! "p" "lamp" "#ff0000" "#xyz000")"##,
+            r##"(ui/set-indicator-colors! "p" "text" "#ff0000" "#606060")"##,
+        ] {
+            assert!(f.eval(invalid).is_err(), "{invalid}");
+        }
+
+        for _ in 0..CONTROL_CAPACITY {
+            f.eval("(ui/show!)").unwrap();
+        }
+        assert!(f.eval(r#"(ui/unbind! "p" "lamp")"#).is_err());
+        assert!(
+            f.eval(r#"(ui/indicator-add! "p" "lamp" "Replacement" #f)"#)
+                .is_err()
+        );
+        panels(|model| {
+            assert_eq!(
+                model
+                    .control("p", "lamp")
+                    .unwrap()
+                    .binding
+                    .as_ref()
+                    .unwrap()
+                    .key,
+                "second"
+            );
+        })
+        .unwrap();
+        f.update();
+        f.eval(r#"(ui/unbind! "p" "text")"#).unwrap();
+        f.eval(r#"(ui/indicator-add! "p" "lamp" "Replacement" #f)"#)
+            .unwrap();
+        f.update();
+        let text = f.bridge.controls.control("p", "text").unwrap();
+        assert!(text.binding.is_none());
+        assert_eq!(
+            text.format,
+            crate::control_panels::ReadoutFormat::Engineering(15)
+        );
+        assert!(matches!(&text.kind, ControlKind::Readout(value) if value == "new manual"));
+        let lamp = &f.bridge.controls.panels[0].controls[0];
+        assert_eq!(lamp.label, "Replacement");
+        assert!(lamp.binding.is_none());
+        assert!(
+            matches!(lamp.kind, ControlKind::Indicator { value: false, colors } if
+            colors == crate::control_panels::IndicatorColors::default())
+        );
+        f.eval(
+            r#"
+            (ui/bind! "p" "lamp" "key" 1)
+            (ui/control-remove! "p" "lamp")
+            (ui/bind! "p" "text" "key" 1)
+            (ui/panel-remove! "p")
+        "#,
+        )
+        .unwrap();
+        f.update();
+        assert!(f.bridge.controls.panels.is_empty());
+    }
+
+    #[test]
     fn ordered_ui_definitions_validation_and_programmatic_values() {
         let mut f = Fixture::new();
         f.eval(

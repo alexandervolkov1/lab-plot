@@ -32,6 +32,114 @@ fn submit(repl: &mut Repl, source: &str) {
 }
 
 #[test]
+fn gui_cancel_tracks_target_and_cooperative_boundary_without_repl_commands() {
+    use super::super::scenario_control::{ScenarioState, ScenarioWait};
+
+    let (release, gate) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(gate));
+    let (entered, observed) = mpsc::channel();
+    let mut repl = Repl::new(Vec::new(), move |engine| {
+        engine.register_fn("checkpoint", move || {
+            entered.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+        });
+    });
+    let check = |repl: &Repl, label: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (snapshot, pending) = repl.scenario_view();
+            if snapshot.state.label() == label {
+                return (snapshot, pending);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wanted {label}, got {snapshot:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    assert!(check(&repl, "Idle").0.id.is_none());
+    repl.input = r#"(scenario/start! (lambda () (error! "must not run"))) (checkpoint)"#.into();
+    repl.execute_input();
+    observed.recv_timeout(WAIT).unwrap();
+    let (scheduled, _) = check(&repl, "Scheduled");
+    let first = scheduled.id.unwrap();
+    assert!(repl.request_scenario_cancel(first));
+    assert!(check(&repl, "Scheduled").1);
+    assert!(!repl.request_scenario_cancel(first));
+    release.send(()).unwrap();
+    finish(&mut repl);
+    let (cancelled, pending) = check(&repl, "Cancelled");
+    assert!(!pending);
+    assert_eq!(
+        cancelled.elapsed(Instant::now()),
+        cancelled.elapsed(Instant::now() + WAIT)
+    );
+    assert_eq!(repl.history.len(), 2);
+    assert_eq!(repl.command_history.commands.len(), 1);
+
+    submit(
+        &mut repl,
+        r#"(scenario/start! (lambda () (checkpoint) (scenario/sleep! 60000) (error! "must not resume")))"#,
+    );
+    observed.recv_timeout(WAIT).unwrap();
+    let running = check(&repl, "Running").0;
+    let second = running.id.unwrap();
+    assert_ne!(second, first);
+    assert!(!repl.request_scenario_cancel(first));
+    assert!(repl.request_scenario_cancel(second));
+    assert!(check(&repl, "Running").1);
+    release.send(()).unwrap();
+    finish(&mut repl);
+    assert_eq!(check(&repl, "Cancelled").0.id, Some(second));
+
+    submit(&mut repl, "(scenario/start! (lambda () (checkpoint) 42))");
+    observed.recv_timeout(WAIT).unwrap();
+    let third = check(&repl, "Running").0.id.unwrap();
+    assert!(repl.request_scenario_cancel(third));
+    release.send(()).unwrap();
+    finish(&mut repl);
+    let (completed, pending) = check(&repl, "Completed");
+    assert!(!pending);
+    assert!(
+        matches!(&completed.state, ScenarioState::Completed(result) if result.as_ref() == "42")
+    );
+    assert!(!repl.request_scenario_cancel(third));
+
+    submit(
+        &mut repl,
+        "(scenario/start! (lambda () (scenario/sleep! 60000)))",
+    );
+    finish(&mut repl);
+    let waiting = check(&repl, "Waiting").0;
+    assert!(
+        matches!(waiting.state, ScenarioState::Waiting(ScenarioWait::Timer(deadline)) if deadline > Instant::now())
+    );
+    assert!(repl.request_scenario_cancel(waiting.id.unwrap()));
+    assert_eq!(check(&repl, "Cancelled").0.id, waiting.id);
+
+    submit(
+        &mut repl,
+        r#"(scenario/start! (lambda () (error! "scenario failure")))"#,
+    );
+    finish(&mut repl);
+    assert!(
+        matches!(&check(&repl, "Failed").0.state, ScenarioState::Failed(error) if error.contains("scenario failure"))
+    );
+
+    submit(
+        &mut repl,
+        "(scenario/start! (lambda () (scenario/sleep! 60000)))",
+    );
+    finish(&mut repl);
+    let waiting = check(&repl, "Waiting").0;
+    repl.begin_close();
+    assert_eq!(check(&repl, "Cancelled").0.id, waiting.id);
+    assert!(!repl.request_scenario_cancel(waiting.id.unwrap()));
+}
+
+#[test]
 fn callback_starts_scenario_and_accepted_requests_keep_their_own_results() {
     let mut connection = Integration::default();
     let sender = connection.sender();
@@ -212,7 +320,7 @@ fn closing_request_channel_releases_a_worker_with_a_long_timer() {
             notifications,
             responses,
             None,
-            &AtomicBool::new(false),
+            (&AtomicBool::new(false), ScenarioControl::default()),
         );
         exited.send(()).unwrap();
     });
@@ -334,6 +442,10 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
     use lab_plot::integration::Phase;
     use serde_json::json;
 
+    let mut app = LabPlot::new(Vec::new());
+    // Warm up the Debug Engine before starting the socket fixture's deadline.
+    submit(&mut app.repl, "#t");
+    finish(&mut app.repl);
     let (respond, reply) = mpsc::channel();
     let (next_sample, send_sample) = mpsc::channel();
     let (address, server) = mock(move |mut reader| {
@@ -368,7 +480,6 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
         until_closed(&mut reader);
     });
 
-    let mut app = LabPlot::new(Vec::new());
     app.connection.sender().connect(address).unwrap();
     let ctx = eframe::egui::Context::default();
     let mut frame = eframe::Frame::_new_kittest();
@@ -384,7 +495,9 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
             let _ = ctx.run_logic(&input, |ctx| app.logic(ctx, &mut frame));
             assert!(
                 Instant::now() < deadline,
-                "minimized scenario progress timed out"
+                "minimized scenario progress timed out: {:?}, {:?}",
+                app.repl.scenario_view().0,
+                app.connection.reason,
             );
             thread::sleep(Duration::from_millis(1));
         }
@@ -398,6 +511,8 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
         (lab/subscribe! '("signal"))
         (ui/panel-add! "p" "Scenario")
         (ui/button-add! "p" "status" "Status" scenario/status)
+        (ui/readout-add! "p" "live" "Live voltage" "manual")
+        (ui/bind! "p" "live" "signal" 5000)
         (scenario/start! (lambda () (let ((power (lab/get "power")))
                                      (scenario/sleep! 60000) power)))
     "#,
@@ -410,6 +525,11 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
             && !app.repl.is_busy()
     });
     assert!(app.repl.scenario_running.load(Ordering::Relaxed));
+    assert!(matches!(
+        app.repl.scenario_view().0.state,
+        super::super::scenario_control::ScenarioState::Running
+    ));
+    assert!(!app.connection.controls.visible);
     assert_eq!(
         app.connection
             .measurements()
@@ -418,6 +538,9 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
             .sequence,
         1
     );
+    assert!(matches!(app.connection.indicator_measurements(),
+        lab_plot::integration::IndicatorMeasurements::Ready(entries)
+            if entries["signal"].as_ref().unwrap().sequence == 1));
     respond.send(()).unwrap();
     submit(&mut app.repl, "(scenario/status)");
     pump(&mut app, &|app| !app.repl.is_busy());
@@ -447,10 +570,14 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
         2
     );
     assert!(app.connection.stream_error.is_none());
+    let (snapshot, _) = app.repl.scenario_view();
+    assert!(app.repl.request_scenario_cancel(snapshot.id.unwrap()));
+    pump(&mut app, &|app| {
+        app.repl.scenario_view().0.state.label() == "Cancelled"
+    });
     submit(
         &mut app.repl,
         r#"
-        (scenario/cancel!)
         (scenario/start! (lambda () (lab/set! "power" 12) (error "unexpected suffix")))
     "#,
     );

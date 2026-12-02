@@ -1,6 +1,10 @@
-use super::{list, record, string, text_limit};
+use std::time::Duration;
+
+use super::{exact_u64, list, parse_color, record, string, text_limit};
 use crate::{
-    control_panels::{ControlKind, ControlValue, PanelCommand},
+    control_panels::{
+        ControlKind, ControlValue, IndicatorColors, MeasurementBinding, PanelCommand, ReadoutFormat,
+    },
     integration::ControlSender,
     steel_callbacks::{install, panels, procedure_predicate, send},
 };
@@ -224,6 +228,8 @@ pub fn register_ui_functions(engine: &mut Engine, sender: ControlSender) {
         },
     );
 
+    register_live_controls(engine, &sender);
+
     engine.register_fn(
         "ui/set-enabled!",
         move |panel: SteelString, control: SteelString, input: SteelVal| -> Result<bool, String> {
@@ -240,4 +246,132 @@ pub fn register_ui_functions(engine: &mut Engine, sender: ControlSender) {
             })
         },
     );
+}
+
+fn register_live_controls(engine: &mut Engine, sender: &ControlSender) {
+    let tx = sender.clone();
+    engine.register_fn(
+        "ui/indicator-add!",
+        move |panel: SteelString, id: SteelString, title: SteelString, initial: SteelVal| {
+            let (panel, id, title) = control_labels(&panel, &id, &title)?;
+            let kind = ControlKind::Indicator {
+                value: boolean(initial)?,
+                colors: IndicatorColors::default(),
+            };
+            install(&tx, panel, id, title, kind, None)
+        },
+    );
+
+    let tx = sender.clone();
+    engine.register_fn(
+        "ui/bind!",
+        move |panel: SteelString, id: SteelString, key: SteelString, max_age: SteelVal| {
+            text_limit(&key)?;
+            if key.is_empty() {
+                return Err("Signal key cannot be empty".into());
+            }
+            let max_age = exact_u64(max_age)
+                .filter(|&age| age > 0)
+                .ok_or("max-age-ms must be a positive integer in the u64 range")?;
+            set_binding(
+                &tx,
+                &panel,
+                &id,
+                Some(MeasurementBinding {
+                    key: key.as_str().into(),
+                    max_age: Duration::from_millis(max_age),
+                }),
+            )
+        },
+    );
+
+    let tx = sender.clone();
+    engine.register_fn("ui/unbind!", move |panel: SteelString, id: SteelString| {
+        set_binding(&tx, &panel, &id, None)
+    });
+
+    let tx = sender.clone();
+    engine.register_fn(
+        "ui/set-format!",
+        move |panel: SteelString, id: SteelString, format: SteelString, precision: SteelVal| {
+            let panel = label(&panel, "Panel ID")?;
+            let control = label(&id, "Control ID")?;
+            let precision = exact_u64(precision)
+                .filter(|&n| n <= 15)
+                .ok_or("Precision must be an integer from 0 to 15")?
+                as usize;
+            let format = match format.as_str() {
+                "auto" => ReadoutFormat::Auto,
+                "fixed" => ReadoutFormat::Fixed(precision),
+                "scientific" => ReadoutFormat::Scientific(precision),
+                "engineering" => ReadoutFormat::Engineering(precision),
+                _ => return Err("Expected auto, fixed, scientific or engineering".into()),
+            };
+            send(&tx, |model| {
+                if !matches!(
+                    model.control(&panel, &control)?.kind,
+                    ControlKind::Readout(_)
+                ) {
+                    return Err("Only Readout supports numeric formatting".into());
+                }
+                Ok(PanelCommand::SetFormat {
+                    panel,
+                    control,
+                    format,
+                })
+            })
+        },
+    );
+
+    let tx = sender.clone();
+    engine.register_fn(
+        "ui/set-indicator-colors!",
+        move |panel: SteelString,
+              id: SteelString,
+              when_true: SteelString,
+              when_false: SteelString| {
+            let panel = label(&panel, "Panel ID")?;
+            let control = label(&id, "Control ID")?;
+            let colors = IndicatorColors {
+                when_true: parse_color(&when_true)?,
+                when_false: parse_color(&when_false)?,
+            };
+            send(&tx, |model| {
+                if !matches!(
+                    model.control(&panel, &control)?.kind,
+                    ControlKind::Indicator { .. }
+                ) {
+                    return Err("Only Indicator supports lamp colors".into());
+                }
+                Ok(PanelCommand::SetIndicatorColors {
+                    panel,
+                    control,
+                    colors,
+                })
+            })
+        },
+    );
+}
+
+fn set_binding(
+    sender: &ControlSender,
+    panel: &SteelString,
+    id: &SteelString,
+    binding: Option<MeasurementBinding>,
+) -> Result<bool, String> {
+    let panel = label(panel, "Panel ID")?;
+    let control = label(id, "Control ID")?;
+    send(sender, |model| {
+        if !matches!(
+            model.control(&panel, &control)?.kind,
+            ControlKind::Readout(_) | ControlKind::Indicator { .. }
+        ) {
+            return Err("Only Readout and Indicator support measurement bindings".into());
+        }
+        Ok(PanelCommand::SetBinding {
+            panel,
+            control,
+            binding,
+        })
+    })
 }
