@@ -33,7 +33,9 @@
 файлы верхнего уровня этого каталога при запуске. Имя `globals.scm`
 служит соглашением. В Steel Language Server 0.8.3 без переменной
 используется `$STEEL_HOME/lsp`, по умолчанию `%USERPROFILE%\.steel\lsp`
-в Windows.
+в Windows. При заданном `STEEL_LSP_HOME` сервер читает только указанный
+каталог. Проектная настройка Zed действует для процесса LSP своего
+рабочего дерева.
 [Загрузка конфигурации в Steel](https://github.com/mattwparas/steel/blob/498eacfc41b21d52ea81b3fd4c7722acffe423c8/crates/steel-language-server/src/backend.rs)
 
 В другом редакторе задайте переменную для процесса LSP конкретного
