@@ -12,7 +12,7 @@
 - A scenario can wait on the latest measurement of a confirmed subscription with a freshness limit and timeout. [Measurement waits](docs/scenarios.md#measurement-waits)
 - Controls supports live readouts and Boolean lamps with freshness and availability states. Its system block shows scenario progress and submits cooperative cancellation by ID. [Live controls](docs/control-panels.md) · [Scenario controls](docs/scenarios.md#controls)
 - The client suite uses loopback transports and headless egui frames. The opt-in server contract covers the Arduino driver with memory-backed I/O, the EMA/PID plot path, and live PID retuning on a virtual thermal plant over TCP and WS. [Contract tests](tests/server_contract/src)
-- Against lab-server `master`, `server_status` has no client request variant or Steel function. `ping` is available in Rust only. External experiment Save is reachable via `(lab/component! "{\"action\":\"save\"}")` without a dedicated helper, GUI action, or Save-specific contract test. SQLite recording and audit are server features. WSS needs an external TLS endpoint in front of the server's loopback WS listener. [Protocol](https://github.com/alexandervolkov1/lab-server/blob/master/docs/protocol.md) · [Diagnostics](https://github.com/alexandervolkov1/lab-server/blob/master/docs/server-status.md) · [Processing API](https://github.com/alexandervolkov1/lab-server/blob/master/docs/processing-api.md)
+- Steel exposes `lab/ping`, `lab/server-status`, and `lab/save!`. Contracts with lab-server v0.2.0 cover diagnostics and saving an external experiment over TCP and WebSocket. WSS needs an external TLS endpoint in front of the server's loopback WS listener. [Client diagnostics](README.md#диагностика-соединения-и-сервера) · [Saving experiments](docs/processing.md#saving-an-external-experiment)
 
 ## Priorities
 
@@ -26,13 +26,12 @@
 8. **Measurement-driven conditions (implemented).** Wait on current measurements with freshness, timeout and subscription-period checks.
 9. **Scenario integration coverage (implemented).** Exercise experiment conditions, stream loss and uncertain mutations with virtual and loopback fixtures.
 10. **Live indicators and scenario controls (implemented).** Bind readouts and Boolean lamps to confirmed observations and show or cancel the current scenario in Controls.
-11. **Additional server APIs and stabilization.** Prioritize compatibility gaps and decide which need first-class APIs and integration coverage.
+11. **Server diagnostics and experiment Save (implemented).** Expose confirmed Steel operations and verify them against lab-server v0.2.0.
 
 ## Deferred
 
-- Physical-instrument qualification is separate from the automated client contract. Dedicated server diagnostics, experiment Save controls, and recording or audit views are candidates pending prioritization.
+- Physical-instrument qualification is separate from the automated client contract. GUI diagnostics, experiment Save controls, and recording or audit views are candidates pending prioritization.
 
 ## Open decisions
 
 - Agree on a separate contract before supporting equipment workflows across reconnects.
-- Decide which server diagnostics and experiment management operations belong in Steel or the GUI, and which warrant compatibility tests against `master`.

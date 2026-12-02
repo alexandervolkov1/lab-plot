@@ -154,6 +154,158 @@ fn result(
 }
 
 #[test]
+fn steel_diagnostics_and_save_preserve_exact_results_errors_and_streaming() {
+    for ws in [false, true] {
+        let mut c = Integration::default();
+        let mut p = PlotState::default();
+        let steel = SteelWorker::new(c.sender());
+        let (resume, permit) = mpsc::channel();
+        let (endpoint, task) = server(ws, move |mut peer| {
+            peer.hello();
+            assert_eq!(peer.read(), json!({"id":2,"op":"ping"}));
+            peer.send(json!({"id":2,"status":"ok"}));
+            assert_eq!(
+                peer.read(),
+                json!({"id":3,"op":"subscribe","keys":["sample"]})
+            );
+            peer.send(json!({"id":3,"status":"ok","keys":["sample"]}));
+            assert_eq!(peer.read(), json!({"id":4,"op":"server_status"}));
+            peer.send(json!({"event":"measurement","status":"ok","key":"sample",
+                "value":42,"unit":"degC","completed_at_unix_ms":1}));
+            permit.recv_timeout(WAIT).unwrap();
+            peer.send(json!({"id":4,"status":"ok","data":{
+                "server":{"state":"running","error":null,"uptime_ms":u64::MAX,"active_clients":1,
+                          "listeners":{"tcp":{"state":"accepting","address":"127.0.0.1:7240","error":null},
+                                       "websocket":{"state":"disabled","address":null,"error":null}}},
+                "ports":[{"id":"loopback","state":"available","reason":null,
+                          "loss_epoch":9_007_199_254_740_993_u64,"last_success_unix_ms":null}],
+                "devices":[],"processing":[],
+                "recorder":{"enabled":false,"state":"disabled","session_id":null,
+                            "losses":null,"error":null}
+            }}));
+            assert_eq!(peer.read(), json!({"id":5,"op":"server_status"}));
+            peer.send(json!({"id":5,"status":"error","error":"status_too_large"}));
+            for (id, error) in [
+                (6, "no_experiment_file"),
+                (7, "revision_conflict"),
+                (8, "experiment_write_failed"),
+                (9, "runtime_busy"),
+            ] {
+                assert_eq!(
+                    peer.read(),
+                    json!({"id":id,"op":"components","command":{"action":"save"}})
+                );
+                peer.send(json!({"id":id,"status":"error","error":error}));
+            }
+            assert_eq!(
+                peer.read(),
+                json!({"id":10,"op":"components","command":{"action":"save"}})
+            );
+            peer.send(json!({"id":10,"status":"ok","data":{"revision":u64::MAX}}));
+            peer.send(json!({"event":"measurement","status":"ok","key":"sample",
+                "value":43,"unit":"degC","completed_at_unix_ms":2}));
+            peer.until_closed();
+        });
+        c.sender().connect_endpoint(endpoint).unwrap();
+        pump(&mut c, &mut p, |c| c.phase() == Phase::Ready);
+        assert_eq!(
+            result(
+                &mut c,
+                &mut p,
+                steel.eval(r#"(lab/ping) (lab/subscribe! '("sample"))"#.into())
+            )
+            .unwrap(),
+            ["#true", "(\"sample\")"]
+        );
+        let diagnostic = steel.eval(
+            r#"
+            (define (field fields key) (cadr (assoc key fields)))
+            (let* ((snapshot (lab/server-status))
+                   (server (field snapshot "server"))
+                   (port (car (field snapshot "ports")))
+                   (listener (field (field server "listeners") "tcp"))
+                   (recorder (field snapshot "recorder")))
+              (and (= (field server "uptime_ms") 18446744073709551615)
+                   (= (field port "loss_epoch") 9007199254740993)
+                   (equal? (field listener "address") "127.0.0.1:7240")
+                   (equal? (field server "state") "running")
+                   (null? (field port "last_success_unix_ms"))
+                   (null? (field listener "error"))
+                   (null? (field snapshot "devices"))
+                   (null? (field recorder "losses"))
+                   (equal? (field recorder "enabled") #false)))
+        "#
+            .into(),
+        );
+        pump(&mut c, &mut p, |c| c.measurements().get("sample").is_some());
+        assert_eq!(diagnostic.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(c.subscriptions.iter().collect::<Vec<_>>(), ["sample"]);
+        resume.send(()).unwrap();
+        assert_eq!(
+            result(&mut c, &mut p, diagnostic).unwrap().last().unwrap(),
+            "#true"
+        );
+
+        for (command, code) in [
+            ("(lab/server-status)", "status_too_large"),
+            ("(lab/save!)", "no_experiment_file"),
+            ("(lab/save!)", "revision_conflict"),
+            ("(lab/save!)", "experiment_write_failed"),
+            ("(lab/save!)", "runtime_busy"),
+        ] {
+            let error = result(&mut c, &mut p, steel.eval(command.into())).unwrap_err();
+            assert!(error.contains(&format!("Server error: {code}")), "{error}");
+            assert_eq!(c.phase(), Phase::Ready);
+        }
+        let save = steel.eval(r#"(= (field (lab/save!) "revision") 18446744073709551615)"#.into());
+        assert_eq!(result(&mut c, &mut p, save).unwrap(), ["#true"]);
+        pump(&mut c, &mut p, |c| {
+            c.measurements()
+                .get("sample")
+                .is_some_and(|entry| entry.sequence == 2)
+        });
+        assert_eq!(c.subscriptions.iter().collect::<Vec<_>>(), ["sample"]);
+        c.begin_close();
+        pump(&mut c, &mut p, Integration::is_closed);
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn missing_diagnostics_and_save_replies_keep_read_and_mutation_failures_distinct() {
+    for (command, frame, expected) in [
+        (
+            "(lab/server-status)",
+            json!({"id":2,"op":"server_status"}),
+            "ResponseUnavailable",
+        ),
+        (
+            "(lab/save!)",
+            json!({"id":2,"op":"components","command":{"action":"save"}}),
+            "OutcomeUnknown",
+        ),
+    ] {
+        let mut c = Integration::new(ClientOptions {
+            request_timeout: Duration::from_secs(1),
+            ..Default::default()
+        });
+        let mut p = PlotState::default();
+        let steel = SteelWorker::new(c.sender());
+        let (endpoint, task) = server(false, move |mut peer| {
+            peer.hello();
+            assert_eq!(peer.read(), frame);
+            peer.until_closed();
+        });
+        c.sender().connect_endpoint(endpoint).unwrap();
+        pump(&mut c, &mut p, |c| c.phase() == Phase::Ready);
+        let error = result(&mut c, &mut p, steel.eval(command.into())).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        pump(&mut c, &mut p, |c| c.phase() == Phase::Stopped);
+        task.join().unwrap();
+    }
+}
+
+#[test]
 fn steel_confirmed_results_types_errors_and_structured_describe_over_tcp_and_ws() {
     for ws in [false, true] {
         let mut c = Integration::default();

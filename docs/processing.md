@@ -22,11 +22,35 @@ or `outcome_unknown` if returned by the server.
 | `lab/component-delete!` | name, cascade Boolean, expected revision |
 | `lab/controller-bind!` | name, target key, timeout ms, expected revision |
 | `lab/controller-state!` | name, state string, expected revision |
+| `lab/save!` | none |
 | `lab/component!` | generic command JSON string, including pagination |
 
 Results preserve descriptor data as association lists with string keys; JSON arrays
 become lists, null becomes an empty list, and numbers/booleans retain their types.
 The client contains no switch on concrete component types.
+
+### Saving an external experiment
+
+`(lab/save!)` sends one `components/save` request. The server writes the full
+configuration graph, including normalized parameters and output bindings,
+to the external TOML selected at startup through `processing.file` with
+`schema_version = 1`.
+The result is an alist such as `(("revision" 4))`. The client does not choose
+a destination or write a local copy.
+
+Save preserves the live revision, controller modes, output ownership and
+algorithm state. These runtime values are not persisted in the experiment
+file. At restart the server builds a new revision and component identities,
+starts PID controllers in Shadow and leaves outputs in Manual.
+
+The server returns `no_experiment_file` for inline configurations,
+`revision_conflict` if the revision changed while preparing the file,
+`experiment_write_failed` for a write or replace failure, and
+`runtime_busy` if another Save is pending on the same connection. If a
+sent Save loses its reply, Steel reports `OutcomeUnknown`. The client
+attempts Save once. [Server Save contract](https://github.com/alexandervolkov1/lab-server/blob/55c2b7965959c7c8050127e0a949057e9525c5b6/docs/processing-api.md)
+
+### Live parameter edits
 
 `lab/parameter-set!` sends one `components/parameter_set` request and waits for its
 snapshot response. It keeps no local configuration copy. Integer (including i64
@@ -150,7 +174,7 @@ cargo check --all-targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test --release
-# Additional contract with the sibling lab-server checkout:
+# Additional contract with the sibling lab-server v0.2.0 checkout
 $env:CARGO_TARGET_DIR = (Join-Path (Get-Location) 'target')
 cargo test --manifest-path tests/server_contract/Cargo.toml
 cargo test --release --manifest-path tests/server_contract/Cargo.toml
@@ -164,5 +188,8 @@ against a virtual thermal plant over TCP and WS. It checks all four live edits
 in Auto, the new setpoint observation, unchanged output authority, manual
 power blocking and server validation errors. The main suite checks one-request
 Steel parameter updates (Integer/Float/Boolean/Choice), server errors and
-hidden/reopened REPL state. One existing smoke test needs an external server
+hidden/reopened REPL state. The server contract also exercises diagnostics
+and `status_too_large` over both transports. Save uses a temporary external
+TOML and verifies the returned revision, the saved parameter and binding,
+and live output authority. One existing smoke test needs an external server
 and stays ignored by default.

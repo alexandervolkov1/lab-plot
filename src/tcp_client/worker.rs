@@ -406,7 +406,12 @@ impl Worker {
         Ok(written.complete || written.offset != offset)
     }
     fn incoming(&mut self, frame: &str) -> Result<(), StopReason> {
-        let message = parse_message(frame).map_err(StopReason::Protocol)?;
+        let message = super::protocol::parse_message_for(frame, |id| {
+            self.pending.get(&id).is_some_and(|pending| {
+                matches!(pending.command.request, Some(Request::ServerStatus))
+            })
+        })
+        .map_err(StopReason::Protocol)?;
         match message {
             Incoming::Response(response) => {
                 let pending = self
@@ -513,8 +518,9 @@ fn matches_request(request: &Request, response: &ResponseData) -> bool {
         };
     }
     match (request, response) {
-        (Request::Components { .. }, ResponseData::Components(_)) => true,
-        (Request::Ping | Request::Set { .. } | Request::InvokeAction { .. }, ResponseData::Ack)
+        (Request::Components { .. }, ResponseData::Components(_))
+        | (Request::ServerStatus, ResponseData::ServerStatus(_))
+        | (Request::Ping | Request::Set { .. } | Request::InvokeAction { .. }, ResponseData::Ack)
         | (Request::Describe, ResponseData::Parameters(_) | ResponseData::Description { .. })
         | (
             Request::Subscribe { .. } | Request::Unsubscribe { .. },
@@ -583,6 +589,7 @@ mod tests {
                 RequestFailure::OutcomeUnknown,
             ),
             (Request::Ping, RequestFailure::ResponseUnavailable),
+            (Request::ServerStatus, RequestFailure::ResponseUnavailable),
         ] {
             for mode in ["unsent", "blocked", "partial", "error", "panic"] {
                 let mut worker = worker(request.clone());

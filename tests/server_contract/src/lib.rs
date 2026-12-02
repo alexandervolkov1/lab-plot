@@ -114,12 +114,19 @@ mod tests {
             registry.register_device("memory", device).unwrap();
         }
         let service = DeviceService::new(CommandRouter::new(registry), 8);
+        let mut oversized_registry = DeviceRegistry::new();
+        for n in 0..10 {
+            oversized_registry
+                .register_unavailable_port(format!("unavailable-{n}"), "reason".repeat(1000))
+                .unwrap();
+        }
+        let oversized_service = DeviceService::new(CommandRouter::new(oversized_registry), 8);
         let worker = thread::spawn(move || worker.run());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            for service in [&service, &oversized_service] {
                 let start = Instant::now();
                 let socket = loop {
                     match listener.accept() {
@@ -134,7 +141,7 @@ mod tests {
                 if ws {
                     lab_server::websocket::serve_connection(
                         socket,
-                        &service,
+                        service,
                         &[],
                         &AtomicBool::new(false),
                     )
@@ -151,6 +158,12 @@ mod tests {
         };
         let client = Client::start_endpoint(endpoint.clone(), ClientOptions::default()).unwrap();
         assert_eq!(event(&client), ClientEvent::Ready);
+        let ResponseData::ServerStatus(status) = request(&client, Request::ServerStatus) else {
+            panic!("expected diagnostics from the library service");
+        };
+        assert!(status["server"].is_null());
+        assert!(status["recorder"].is_null());
+        assert_eq!(status["devices"][0]["id"], "furnace1");
         let description = request(&client, Request::Describe);
         assert_eq!(description.parameters().unwrap().len(), 1);
         assert_eq!(
@@ -216,6 +229,13 @@ mod tests {
         assert!(client.try_recv().is_none());
         let client = Client::start_endpoint(endpoint, ClientOptions::default()).unwrap();
         assert_eq!(event(&client), ClientEvent::Ready);
+        assert_eq!(
+            request(&client, Request::ServerStatus),
+            ResponseData::Error(ServerError {
+                error: "status_too_large".into(),
+                key: None,
+            })
+        );
         assert_eq!(request(&client, Request::Ping), ResponseData::Ack);
         client.request_shutdown();
         assert!(matches!(event(&client), ClientEvent::Stopped(_)));

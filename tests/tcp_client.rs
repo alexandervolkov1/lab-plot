@@ -107,6 +107,89 @@ fn component_data_and_explicit_server_errors_survive_worker_delivery() {
 }
 
 #[test]
+fn data_envelopes_use_the_correlated_request_even_when_replies_arrive_out_of_order() {
+    let status = json!({"server":null,"ports":[],"devices":[],"processing":[],"recorder":null});
+    let data = status.clone();
+    let (address, server) = mock(move |mut socket| {
+        hello(&mut socket);
+        assert_eq!(
+            read(&mut socket),
+            json!({"id":2,"op":"components","command":{"action":"list"}})
+        );
+        assert_eq!(read(&mut socket), json!({"id":3,"op":"server_status"}));
+        // The payload is deliberately identical. Only the request ID may
+        // distinguish these responses; Components remains an opaque JSON API.
+        for id in [3, 2] {
+            send(&mut socket, json!({"id":id,"status":"ok","data":data}));
+        }
+        until_closed(&mut socket);
+    });
+    let client = ready(address, ClientOptions::default());
+    let sender = client.sender();
+    assert_eq!(
+        sender.request(Request::Components {
+            command: json!({"action":"list"})
+        }),
+        Ok(2)
+    );
+    assert_eq!(sender.request(Request::ServerStatus), Ok(3));
+    assert_eq!(
+        event(&client),
+        ClientEvent::Response(Response {
+            id: 3,
+            data: ResponseData::ServerStatus(status.clone()),
+        })
+    );
+    assert_eq!(
+        event(&client),
+        ClientEvent::Response(Response {
+            id: 2,
+            data: ResponseData::Components(status),
+        })
+    );
+    client.request_shutdown();
+    assert_eq!(stopped(&client), (vec![], StopReason::Shutdown));
+    server.join().unwrap();
+}
+
+#[test]
+fn incompatible_diagnostics_reply_stops_the_session_without_accepting_an_ack() {
+    for (reply, reason) in [
+        (
+            json!({"id":2,"status":"ok"}),
+            "response does not match request",
+        ),
+        (
+            json!({"id":2,"status":"ok","data":{"revision":17}}),
+            "invalid server_status data",
+        ),
+        (
+            json!({"id":2,"status":"ok","data":null}),
+            "invalid server_status data",
+        ),
+    ] {
+        let (address, server) = mock(move |mut socket| {
+            hello(&mut socket);
+            assert_eq!(read(&mut socket), json!({"id":2,"op":"server_status"}));
+            send(&mut socket, reply);
+            until_closed(&mut socket);
+        });
+        let client = ready(address, ClientOptions::default());
+        assert_eq!(client.sender().request(Request::ServerStatus), Ok(2));
+        let (events, stop) = stopped(&client);
+        assert!(matches!(stop, StopReason::Protocol(ParseError(error)) if error.contains(reason)));
+        assert_eq!(
+            events,
+            vec![ClientEvent::RequestFailed {
+                id: 2,
+                failure: RequestFailure::ResponseUnavailable,
+            }]
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn boolean_describe_and_get_results_keep_one_ready_connection() {
     let (address, server) = mock(|mut socket| {
         hello(&mut socket);

@@ -57,6 +57,7 @@ pub enum ScalarValue {
 pub enum Request {
     Components { command: serde_json::Value },
     Ping,
+    ServerStatus,
     Describe,
     Get { key: String },
     Set { key: String, value: ScalarValue },
@@ -74,6 +75,7 @@ impl Request {
                 RequestFailure::OutcomeUnknown
             }
             Self::Ping
+            | Self::ServerStatus
             | Self::Describe
             | Self::Get { .. }
             | Self::Subscribe { .. }
@@ -118,6 +120,7 @@ pub fn encode_request(id: u64, request: &Request) -> Result<String, EncodeError>
             "id": id,
             "op": "ping"
         }),
+        Request::ServerStatus => json!({"id":id,"op":"server_status"}),
 
         Request::Describe => json!({
             "id": id,
@@ -189,6 +192,7 @@ mod tests {
     fn encodes_basic_requests() {
         let cases = [
             (Request::Ping, "ping"),
+            (Request::ServerStatus, "server_status"),
             (Request::Describe, "describe"),
             (
                 Request::Get {

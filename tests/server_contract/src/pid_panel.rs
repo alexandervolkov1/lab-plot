@@ -8,13 +8,18 @@ use lab_plot::{
 };
 use lab_server::{config::ServerConfig, startup::start};
 use std::{
-    sync::{Mutex, atomic::AtomicBool},
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use steel::{SteelVal, steel_vm::engine::Engine};
 
-const VIRTUAL_FURNACE: &str = r#"
+const FURNACE_SERVER: &str = r#"
 [tcp]
 bind = "127.0.0.1:0"
 [websocket]
@@ -27,6 +32,9 @@ model = "thermal_plant"
 id = "furnace1"
 driver = "virtual"
 port = "simulation"
+"#;
+
+const INLINE_COMPONENTS: &str = r#"
 [[processing.components]]
 name = "smooth"
 type_id = "ema"
@@ -44,6 +52,23 @@ setpoint = 20.0
 output_min = 0.0
 output_max = 100.0
 [processing.components.binding]
+target = "furnace1/power"
+command_timeout_ms = 1000
+"#;
+
+const EXTERNAL_EXPERIMENT: &str = r#"
+schema_version = 1
+[[components]]
+name = "loop"
+type_id = "pid"
+max_age_ms = 5000
+[components.inputs]
+input = "furnace1/sample_temperature"
+[components.parameters]
+setpoint = 20.0
+output_min = 0.0
+output_max = 100.0
+[components.binding]
 target = "furnace1/power"
 command_timeout_ms = 1000
 "#;
@@ -88,6 +113,11 @@ fn check_pid_panel(integration: &Mutex<Integration>, endpoint: Endpoint) {
     register_ui_functions(&mut engine, sender.clone());
     sender.connect_endpoint(endpoint).unwrap();
     wait_for(|| integration.lock().unwrap().phase() == Phase::Ready);
+    let error = eval(&mut engine, "(lab/save!)").unwrap_err();
+    assert!(
+        error.contains("Server error: no_experiment_file"),
+        "{error}"
+    );
     eval(
         &mut engine,
         include_str!("../../../scripts/arduino-pid-control.scm"),
@@ -178,32 +208,188 @@ fn check_pid_panel(integration: &Mutex<Integration>, endpoint: Endpoint) {
 
 #[test]
 fn pid_panel_retunes_in_auto_without_releasing_a_virtual_output() {
+    let config = ServerConfig::from_toml(&format!("{FURNACE_SERVER}{INLINE_COMPONENTS}")).unwrap();
     for ws in [false, true] {
-        let server = start(&ServerConfig::from_toml(VIRTUAL_FURNACE).unwrap()).unwrap();
-        let endpoint = if ws {
-            format!(
-                "ws://{}/application/v1",
-                server.websocket_addr().unwrap().unwrap()
-            )
-            .parse()
+        with_furnace(&config, ws, check_pid_panel);
+    }
+}
+
+fn with_furnace(
+    config: &ServerConfig,
+    ws: bool,
+    check: impl FnOnce(&Mutex<Integration>, Endpoint) + Send,
+) {
+    let server = start(config).unwrap();
+    let endpoint = if ws {
+        format!(
+            "ws://{}/application/v1",
+            server.websocket_addr().unwrap().unwrap()
+        )
+        .parse()
+        .unwrap()
+    } else {
+        server.local_addr().unwrap().into()
+    };
+    let stop = AtomicBool::new(false);
+    let integration = Mutex::new(Integration::default());
+    let mut plots = PlotState::default();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| server.run_until(&stop).unwrap());
+        let integration = &integration;
+        let check = scope.spawn(move || check(integration, endpoint));
+        while !check.is_finished() {
+            integration.lock().unwrap().update(&mut plots);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let result = check.join();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        result.unwrap();
+    });
+}
+
+struct ExperimentFiles(PathBuf);
+
+impl ExperimentFiles {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
-        } else {
-            server.local_addr().unwrap().into()
-        };
-        let stop = AtomicBool::new(false);
-        let integration = Mutex::new(Integration::default());
-        let mut plots = PlotState::default();
-        thread::scope(|scope| {
-            let server = scope.spawn(|| server.run_until(&stop).unwrap());
-            let check = scope.spawn(|| check_pid_panel(&integration, endpoint));
-            while !check.is_finished() {
-                integration.lock().unwrap().update(&mut plots);
-                thread::sleep(Duration::from_millis(2));
-            }
-            let result = check.join();
-            stop.store(true, std::sync::atomic::Ordering::Release);
-            server.join().unwrap();
-            result.unwrap();
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("lab-plot-save-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let files = Self(dir);
+        fs::write(
+            files.config(),
+            format!("{FURNACE_SERVER}\n[processing]\nfile = \"experiment.toml\"\n"),
+        )
+        .unwrap();
+        fs::write(files.0.join("experiment.toml"), EXTERNAL_EXPERIMENT).unwrap();
+        files
+    }
+
+    fn config(&self) -> PathBuf {
+        self.0.join("server.toml")
+    }
+}
+
+impl Drop for ExperimentFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.config());
+        let _ = fs::remove_file(self.0.join("experiment.toml"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn steel_diagnostics_and_external_experiment_save_over_tcp_and_websocket() {
+    for ws in [false, true] {
+        let files = ExperimentFiles::new();
+        let path = files.config();
+        let config = ServerConfig::load(&path).unwrap();
+        with_furnace(&config, ws, |integration, endpoint| {
+            check_external_save(integration, endpoint, &path);
         });
     }
+}
+
+fn check_external_save(integration: &Mutex<Integration>, endpoint: Endpoint, path: &Path) {
+    let address = endpoint.clone();
+    let sender = integration.lock().unwrap().sender();
+    let mut engine = Engine::new();
+    register_lab_functions(&mut engine, sender.clone());
+    sender.connect_endpoint(endpoint).unwrap();
+    wait_for(|| integration.lock().unwrap().phase() == Phase::Ready);
+    assert!(matches!(
+        eval(&mut engine, "(lab/ping)").unwrap(),
+        Some(SteelVal::BoolV(true))
+    ));
+    eval(
+        &mut engine,
+        r#"
+        (define (field fields key) (cadr (assoc key fields)))
+        (define (controller page) (car (field page "instances")))
+        (define (power-output)
+          (car (filter (lambda (item) (equal? (field item "key") "furnace1/power"))
+                       (lab/outputs))))
+        (lab/subscribe! '("furnace1/sample_temperature" "processing/loop/setpoint"))
+    "#,
+    )
+    .unwrap();
+    let current_sequence = || {
+        integration
+            .lock()
+            .unwrap()
+            .measurements()
+            .get("processing/loop/setpoint")
+            .map(|entry| entry.sequence)
+    };
+    wait_for(|| current_sequence().is_some());
+    let sequence = current_sequence().unwrap();
+
+    eval(
+        &mut engine,
+        r#"
+        (lab/controller-state! "loop" "auto" (field (lab/components) "revision"))
+        (define authority (power-output))
+        (define changed (lab/parameter-set! "loop" "setpoint" 35.0))
+    "#,
+    )
+    .unwrap();
+    let diagnostics = eval(
+        &mut engine,
+        r#"
+        (let* ((d (lab/server-status))
+               (s (field d "server"))
+               (listeners (field s "listeners"))
+               (processing (car (field d "processing"))))
+          (and (equal? (field s "state") "running")
+               (>= (field s "active_clients") 1)
+               (equal? (field (field listeners "tcp") "state") "accepting")
+               (equal? (field (field listeners "websocket") "state") "accepting")
+               (equal? (field (car (field d "ports")) "id") "simulation")
+               (equal? (field (car (field d "devices")) "id") "furnace1")
+               (equal? (field processing "name") "loop")
+               (equal? (field processing "state") "auto")
+               (equal? (field (field d "recorder") "enabled") #false)))
+    "#,
+    )
+    .unwrap();
+    assert!(
+        matches!(diagnostics, Some(SteelVal::BoolV(true))),
+        "{address:?}"
+    );
+    let saved = eval(
+        &mut engine,
+        r#"
+        (let* ((saved (lab/save!))
+               (after (lab/components))
+               (output (power-output)))
+          (and (= (field saved "revision") (field changed "revision"))
+               (= (field after "revision") (field saved "revision"))
+               (equal? (field (controller after) "state") "auto")
+               (equal? (field (controller after) "binding") (field (controller changed) "binding"))
+               (equal? (field output "owner") (field authority "owner"))
+               (equal? (car (field output "owner")) "loop")
+               (= (field output "generation") (field authority "generation"))))
+    "#,
+    )
+    .unwrap();
+    assert!(matches!(saved, Some(SteelVal::BoolV(true))), "{address:?}");
+    wait_for(|| current_sequence().is_some_and(|new| new > sequence));
+    assert_eq!(integration.lock().unwrap().subscriptions.len(), 2);
+
+    let text = fs::read_to_string(path.with_file_name("experiment.toml")).unwrap();
+    assert!(text.contains("schema_version = 1"));
+    let reloaded = ServerConfig::load(path)
+        .unwrap()
+        .processing
+        .unwrap()
+        .components;
+    assert_eq!(reloaded.len(), 1);
+    let saved = &reloaded[0];
+    assert_eq!(saved.configuration.name, "loop");
+    assert_eq!(saved.configuration.parameters["setpoint"], 35.0);
+    assert_eq!(saved.binding.as_ref().unwrap().target, "furnace1/power");
 }

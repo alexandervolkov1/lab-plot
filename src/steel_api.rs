@@ -176,7 +176,9 @@ fn parameter(p: Parameter) -> SteelVal {
 }
 fn response_value(data: ResponseData) -> Result<SteelVal, String> {
     Ok(match data {
-        ResponseData::Components(value) => json_value(value),
+        ResponseData::Components(value) | ResponseData::ServerStatus(value) => {
+            return json_value(value);
+        }
         ResponseData::Ack => SteelVal::BoolV(true),
         ResponseData::NoData { .. } => absent(),
         ResponseData::Measurement(m) => match m.reading {
@@ -496,6 +498,21 @@ pub fn register_lab_functions(engine: &mut Engine, sender: ControlSender) {
     engine.register_fn("lab/disconnect!", move || tx.disconnect());
     let tx = sender.clone();
     engine.register_fn("lab/status", move || tx.status().name().to_owned());
+    for (name, request) in [
+        ("lab/ping", Request::Ping),
+        ("lab/server-status", Request::ServerStatus),
+        (
+            "lab/save!",
+            Request::Components {
+                command: serde_json::json!({"action":"save"}),
+            },
+        ),
+    ] {
+        let tx = sender.clone();
+        engine.register_fn(name, move || {
+            tx.request_wait(request.clone()).and_then(response_value)
+        });
+    }
     let tx = sender.clone();
     engine.register_fn("lab/subscribe!", move |keys: Vec<String>| {
         tx.request_wait(Request::Subscribe { keys })
@@ -533,9 +550,9 @@ pub fn register_lab_functions(engine: &mut Engine, sender: ControlSender) {
     );
 }
 
-// Descriptor-driven conversion; no component implementation names in the client.
-fn json_value(value: serde_json::Value) -> SteelVal {
-    match value {
+// Shared conversion for opaque component results and diagnostic snapshots.
+fn json_value(value: serde_json::Value) -> Result<SteelVal, String> {
+    Ok(match value {
         serde_json::Value::Null => absent(),
         serde_json::Value::Bool(v) => SteelVal::BoolV(v),
         serde_json::Value::String(v) => string(v),
@@ -544,17 +561,27 @@ fn json_value(value: serde_json::Value) -> SteelVal {
                 scalar(ScalarValue::Integer(n))
             } else if let Some(n) = v.as_u64() {
                 unsigned_integer(n)
+            } else if !v.as_str().contains(['.', 'e', 'E']) {
+                SteelVal::BigNum(steel::gc::Gc::new(
+                    v.as_str().parse().map_err(|_| "Invalid JSON integer")?,
+                ))
             } else {
-                SteelVal::NumV(v.as_f64().expect("JSON number"))
+                SteelVal::NumV(v.as_f64().ok_or("JSON number outside Steel Float range")?)
             }
         }
-        serde_json::Value::Array(values) => list(values.into_iter().map(json_value)),
+        serde_json::Value::Array(values) => list(
+            values
+                .into_iter()
+                .map(json_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         serde_json::Value::Object(values) => list(
             values
                 .into_iter()
-                .map(|(k, v)| list([string(k), json_value(v)])),
+                .map(|(k, v)| Ok(list([string(k), json_value(v)?])))
+                .collect::<Result<Vec<_>, String>>()?,
         ),
-    }
+    })
 }
 
 #[cfg(test)]

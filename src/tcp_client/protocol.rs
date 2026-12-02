@@ -1,4 +1,4 @@
-//! Strict protocol-v1 decoding. Unknown, duplicate and incompatible fields fail closed.
+//! Strict protocol-v1 envelope and typed field decoding.
 use super::{MAX_RESPONSE_FRAME_BYTES, Number, ScalarValue};
 use serde::de::{Deserialize, DeserializeOwned, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::RawValue;
@@ -51,6 +51,7 @@ pub struct ServerError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResponseData {
     Components(serde_json::Value),
+    ServerStatus(serde_json::Value),
     Ack,
     Hello {
         protocol: String,
@@ -270,7 +271,16 @@ fn action(mut object: Object) -> Result<ActionDescription, ParseError> {
 }
 
 /// Decode one complete UTF-8 frame (without LF), bounded to 64 KiB.
+/// Without request context, a successful `data` envelope retains the
+/// historical `ResponseData::Components` representation.
 pub fn parse_message(frame: &str) -> Result<Incoming, ParseError> {
+    parse_message_for(frame, |_| false)
+}
+
+pub(super) fn parse_message_for(
+    frame: &str,
+    expects_server_status: impl FnOnce(u64) -> bool,
+) -> Result<Incoming, ParseError> {
     if frame.len() > MAX_RESPONSE_FRAME_BYTES {
         return Err(ParseError("frame too long".into()));
     }
@@ -287,7 +297,16 @@ pub fn parse_message(frame: &str) -> Result<Incoming, ParseError> {
             return Err(ParseError("invalid response id".into()));
         }
         let data = match status.as_str() {
-            "ok" if object.0.contains_key("data") => ResponseData::Components(object.take("data")?),
+            "ok" if object.0.contains_key("data") => {
+                if expects_server_status(id) {
+                    let raw: Box<RawValue> = object.take("data")?;
+                    ResponseData::ServerStatus(server_status(&raw).map_err(|error| {
+                        ParseError(format!("invalid server_status data: {}", error.0))
+                    })?)
+                } else {
+                    ResponseData::Components(object.take("data")?)
+                }
+            }
             "ok" if object.0.contains_key("protocol") => ResponseData::Hello {
                 protocol: object.take("protocol")?,
                 version: object.take("version")?,
@@ -337,4 +356,137 @@ pub fn parse_message(frame: &str) -> Result<Incoming, ParseError> {
     };
     object.end()?;
     Ok(result)
+}
+
+// Check the known v1 fields without constructing a second set of subsystem
+// models. Retain the original JSON, including any additional diagnostic fields.
+fn server_status(raw: &RawValue) -> Result<serde_json::Value, ParseError> {
+    let mut snapshot: Object = decode(raw.get())?;
+    if let Some(mut server) = snapshot.take::<Option<Object>>("server")? {
+        server.take::<String>("state")?;
+        server.take::<Option<String>>("error")?;
+        server.take::<u64>("uptime_ms")?;
+        server.take::<u64>("active_clients")?;
+        let mut listeners: Object = server.take("listeners")?;
+        for transport in ["tcp", "websocket"] {
+            let mut listener: Object = listeners.take(transport)?;
+            listener.take::<String>("state")?;
+            listener.take::<Option<String>>("address")?;
+            listener.take::<Option<String>>("error")?;
+        }
+    }
+    for mut port in snapshot.take::<Vec<Object>>("ports")? {
+        port.take::<String>("id")?;
+        port.take::<String>("state")?;
+        port.take::<Option<String>>("reason")?;
+        port.take::<Option<u64>>("loss_epoch")?;
+        port.take::<Option<u64>>("last_success_unix_ms")?;
+    }
+    for mut device in snapshot.take::<Vec<Object>>("devices")? {
+        device.take::<String>("id")?;
+        device.take::<String>("port")?;
+        device.take::<String>("state")?;
+        device.take::<Option<String>>("reason")?;
+    }
+    for mut component in snapshot.take::<Vec<Object>>("processing")? {
+        component.take::<String>("name")?;
+        component.take::<String>("type_id")?;
+        component.take::<String>("state")?;
+        component.take::<Option<String>>("error")?;
+    }
+    if let Some(mut recorder) = snapshot.take::<Option<Object>>("recorder")? {
+        let enabled: bool = recorder.take("enabled")?;
+        recorder.take::<String>("state")?;
+        let session_id: Option<u64> = recorder.take("session_id")?;
+        recorder.take::<Option<String>>("error")?;
+        let losses: Option<Object> = recorder.take("losses")?;
+        if enabled && (session_id.is_none() || losses.is_none()) {
+            return Err(ParseError(
+                "enabled recorder requires a session and losses".into(),
+            ));
+        }
+        for field in ["audit_enabled", "measurements_enabled", "audit_incomplete"] {
+            if enabled {
+                recorder.take::<bool>(field)?;
+            } else {
+                recorder.optional::<bool>(field)?;
+            }
+        }
+        if let Some(mut losses) = losses {
+            for field in [
+                "dropped_events",
+                "dropped_audit_events",
+                "dropped_data_lost_events",
+                "rejected_invalid_data",
+            ] {
+                losses.take::<u64>(field)?;
+            }
+        }
+    }
+    decode(raw.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn diagnostics_validate_known_fields_and_preserve_the_snapshot() {
+        let active = json!({
+            "server":{"state":"running","error":null,"uptime_ms":u64::MAX,"active_clients":1,
+                      "listeners":{"tcp":{"state":"accepting","address":"127.0.0.1:7240","error":null},
+                                   "websocket":{"state":"disabled","address":null,"error":null}}},
+            "ports":[{"id":"device-port","state":"unavailable","reason":"offline",
+                      "loss_epoch":null,"last_success_unix_ms":null}],
+            "devices":[{"id":"device","port":"device-port","state":"unavailable","reason":"offline"}],
+            "processing":[{"name":"filter","type_id":"ema","state":"running","error":null}],
+            "recorder":{"enabled":true,"state":"running","session_id":1,"error":null,
+                        "audit_enabled":true,"measurements_enabled":false,"audit_incomplete":true,
+                        "losses":{"dropped_events":u64::MAX,"dropped_audit_events":0,
+                                  "dropped_data_lost_events":0,"rejected_invalid_data":0}}
+        });
+        let frame = |value| json!({"id":2,"status":"ok","data":value}).to_string();
+        let parse = |value| parse_message_for(&frame(value), |id| id == 2);
+        let mut disabled = active.clone();
+        disabled["recorder"] = json!({"enabled":false,"state":"disabled","session_id":null,
+                                      "losses":null,"error":null});
+        for snapshot in [&active, &disabled] {
+            assert_eq!(
+                parse(snapshot.clone()).unwrap(),
+                Incoming::Response(Response {
+                    id: 2,
+                    data: ResponseData::ServerStatus(snapshot.clone()),
+                })
+            );
+        }
+        assert!(matches!(
+            parse_message(&frame(active.clone())).unwrap(),
+            Incoming::Response(Response {
+                data: ResponseData::Components(_),
+                ..
+            })
+        ));
+
+        for (parent, field, value) in [
+            ("/server", "uptime_ms", json!(-1)),
+            ("/server/listeners/tcp", "address", json!(1)),
+            ("/ports/0", "loss_epoch", json!(1.5)),
+            ("/devices/0", "port", json!(null)),
+            ("/processing/0", "error", json!([])),
+            ("/recorder", "audit_enabled", json!(null)),
+            ("/recorder", "losses", json!(null)),
+            ("/recorder/losses", "rejected_invalid_data", json!("0")),
+        ] {
+            let mut invalid = active.clone();
+            invalid.pointer_mut(parent).unwrap()[field] = value;
+            assert!(parse(invalid).is_err(), "{parent}/{field}");
+        }
+        let mut missing = active;
+        missing["recorder"]
+            .as_object_mut()
+            .unwrap()
+            .remove("audit_incomplete");
+        assert!(parse(missing).is_err());
+    }
 }
