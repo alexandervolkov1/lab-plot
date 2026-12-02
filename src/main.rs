@@ -2,7 +2,7 @@ use eframe::egui;
 #[cfg(test)]
 use lab_plot::plots::{MAX_POINTS, PlotCommand};
 use lab_plot::{
-    integration::{EVENTS_PER_FRAME, Integration, Phase},
+    integration::{ControlSender, EVENTS_PER_FRAME, Integration, Phase},
     plot_display::{measurement_time, show_panes},
     plots::PlotState,
     steel_api::{register_lab_functions, register_plot_functions, register_ui_functions},
@@ -10,6 +10,7 @@ use lab_plot::{
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use steel::steel_vm::engine::Engine;
 mod control_panel_display;
 mod repl;
 #[cfg(test)]
@@ -24,15 +25,19 @@ struct LabPlot {
     plots: PlotState,
 }
 
+fn register_application_api(engine: &mut Engine, sender: ControlSender) {
+    register_plot_functions(engine, sender.clone());
+    register_lab_functions(engine, sender.clone());
+    register_ui_functions(engine, sender);
+}
+
 impl LabPlot {
     fn new(preload_scripts: Vec<PathBuf>) -> Self {
         let connection = Integration::default();
         let sender = connection.sender();
         let repl =
             repl::Repl::with_measurements(preload_scripts, Some(sender.clone()), move |engine| {
-                register_plot_functions(engine, sender.clone());
-                register_lab_functions(engine, sender.clone());
-                register_ui_functions(engine, sender);
+                register_application_api(engine, sender);
             });
 
         Self {

@@ -16,6 +16,55 @@ use super::{super::Repl, *};
 
 mod virtual_plant;
 
+#[test]
+fn steel_lsp_globals_match_the_application_engine() {
+    use std::collections::BTreeSet;
+
+    fn visible_names(engine: &Engine) -> BTreeSet<String> {
+        engine
+            .readable_globals(0)
+            .into_iter()
+            .map(|symbol| symbol.resolve().to_owned())
+            .collect()
+    }
+
+    let integration = Integration::default();
+    let sender = integration.sender();
+    let mut engine = Engine::new();
+    let builtins = visible_names(&engine);
+    let _callbacks = SteelCallbacks::new(&mut engine);
+    let _scenario = Runtime::with_measurements(&mut engine, Some(sender.clone()));
+    crate::register_application_api(&mut engine, sender);
+    let registered = visible_names(&engine);
+    let application: BTreeSet<_> = registered
+        .difference(&builtins)
+        .map(String::as_str)
+        .collect();
+
+    let mut lsp = BTreeSet::new();
+    for (index, line) in include_str!("../../../steel-lsp/globals.scm")
+        .lines()
+        .enumerate()
+    {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        let name = line
+            .strip_prefix("(#%register-global \"")
+            .and_then(|name| name.strip_suffix("\")"))
+            .filter(|name| !name.is_empty() && !name.contains('"'))
+            .unwrap_or_else(|| panic!("Invalid registration on line {}: {line}", index + 1));
+        assert!(lsp.insert(name), "Duplicate LSP global: {name}");
+    }
+    let missing: Vec<_> = application.difference(&lsp).collect();
+    let obsolete: Vec<_> = lsp.difference(&application).collect();
+    assert!(
+        missing.is_empty() && obsolete.is_empty(),
+        "Missing from globals.scm: {missing:?}\nUnregistered in the Engine: {obsolete:?}"
+    );
+}
+
 const WAIT: Duration = Duration::from_secs(20);
 
 fn finish(repl: &mut Repl) {

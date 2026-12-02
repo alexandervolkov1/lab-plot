@@ -2,6 +2,8 @@
 
 GUI для графиков измерений и интерактивного Steel REPL.
 
+[Справочник Steel API](docs/steel-api.md) · [Steel Language Server в Zed](docs/steel-lsp.md)
+
 ```powershell
 cargo run --release
 lab-plot.exe --preload-script scripts/arduino-start.scm

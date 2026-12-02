@@ -1,0 +1,11 @@
+{
+  "lsp": {
+    "steel-language-server": {
+      "binary": {
+        "env": {
+          "STEEL_LSP_HOME": "./steel-lsp"
+        }
+      }
+    }
+  }
+}
