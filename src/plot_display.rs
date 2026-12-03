@@ -197,59 +197,146 @@ fn pane_plot_id(parent: egui::Id, pane: &PlotPane) -> egui::Id {
 }
 
 pub fn show_panes(ui: &mut egui::Ui, plots: &PlotState) {
-    const MIN_STACKED_HEIGHT: f32 = 220.0;
+    const MIN_PLOT_HEIGHT: f32 = 220.0;
     let parent = ui.scope_id();
     let panes = plots.panes();
+    let expanded: Vec<_> = ui.data_mut(|data| {
+        panes
+            .iter()
+            .map(|pane| {
+                let id = pane_plot_id(parent, pane).with("collapsed");
+                data.get_temp::<u64>(id) != Some(plots.pane_generation(&pane.id))
+            })
+            .collect()
+    });
+    let open_count = expanded.iter().filter(|&&open| open).count();
     let time_ranges: Vec<_> = panes
         .iter()
-        .map(|pane| time_bounds(pane_series(plots, pane)))
+        .map(|pane| {
+            if open_count == 0 {
+                None
+            } else {
+                time_bounds(pane_series(plots, pane))
+            }
+        })
         .collect();
 
-    if let [pane] = panes {
-        show_pane(
-            ui,
-            plots,
-            pane,
-            pane_plot_id(parent, pane),
-            time_ranges[0].is_some(),
-            None,
-            None,
-        );
-        return;
-    }
-
-    // Linked manual bounds come from egui_plot. Its auto-fit runs per plot,
-    // so seed every linked pane with the same range across all observations.
+    // Keep the time link when some of its panes are collapsed. Auto-fit runs
+    // per plot, so seed the linked plots with the same range across observations.
     let observations = || time_ranges.iter().flatten();
-    let time_link = (observations().count() > 1).then(|| {
+    let shared_range = (observations().count() > 1).then(|| {
         let mut bounds = PlotBounds::NOTHING;
         for range in observations() {
             bounds.merge_x(range);
         }
-        (parent.with("plot_time_axes"), bounds.range_x())
+        bounds.range_x()
     });
-    let height = ui.available_height() / panes.len() as f32
-        - ui.text_style_height(&egui::TextStyle::Heading)
-        - 2.0 * ui.spacing().item_spacing.y;
+
+    let gap = ui.spacing().item_spacing.y;
+    let header_height =
+        ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Heading) + 2.0 * ui.spacing().button_padding.y,
+        );
+    let headers_height = header_height * panes.len() as f32 + gap * (panes.len() - 1) as f32;
+    let remaining = ui.available_height() - headers_height;
+    let overflow = remaining < (MIN_PLOT_HEIGHT + gap) * open_count as f32;
+    let height = (remaining / open_count.max(1) as f32 - gap).max(MIN_PLOT_HEIGHT);
+    let stacked = panes.len() > 1;
+    let time_group = parent.with("plot_time_axes");
     let draw = |ui: &mut egui::Ui| {
-        for (pane, range) in panes.iter().zip(time_ranges) {
-            let link = time_link.as_ref().filter(|_| range.is_some());
-            show_pane(
-                ui,
-                plots,
-                pane,
-                pane_plot_id(parent, pane),
-                range.is_some(),
-                link,
-                Some(height.max(MIN_STACKED_HEIGHT)),
-            );
+        for ((pane, range), expanded) in panes.iter().zip(time_ranges).zip(expanded) {
+            let plot_id = pane_plot_id(parent, pane);
+            if pane_header(ui, pane, plot_id.with("header"), expanded, header_height).clicked() {
+                ui.data_mut(|data| {
+                    let id = plot_id.with("collapsed");
+                    if expanded {
+                        data.insert_temp(id, plots.pane_generation(&pane.id));
+                    } else {
+                        data.remove::<u64>(id);
+                    }
+                });
+                // Recompute the distribution for the entire stack on the next frame.
+                ui.ctx().request_repaint();
+            }
+            if expanded {
+                let axis = match (range, &shared_range) {
+                    (None, _) => XAxis::Numeric,
+                    (Some(_), None) => XAxis::Time,
+                    (Some(_), Some(shared)) => XAxis::LinkedTime(time_group, shared),
+                };
+                show_pane(
+                    ui,
+                    plots,
+                    pane,
+                    plot_id,
+                    axis,
+                    height,
+                    !stacked && !overflow,
+                );
+            }
         }
     };
-    if height < MIN_STACKED_HEIGHT {
-        egui::ScrollArea::vertical().show(ui, draw);
+    if overflow {
+        egui::ScrollArea::vertical()
+            .id_salt(parent.with("plot_scroll"))
+            .show(ui, draw);
     } else {
         draw(ui);
     }
+}
+
+fn pane_header(
+    ui: &mut egui::Ui,
+    pane: &PlotPane,
+    id: egui::Id,
+    expanded: bool,
+    height: f32,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    let response = ui.interact(rect, id, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), &pane.title)
+    });
+    ui.ctx()
+        .accesskit_node_builder(id, |node| node.set_expanded(expanded));
+    if ui.is_rect_visible(rect) {
+        let visuals = *ui.style().interact(&response);
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect(
+                rect,
+                visuals.corner_radius,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let indent = ui.spacing().indent;
+        let text = egui::WidgetText::from(egui::RichText::new(&pane.title).heading()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (rect.width() - indent).max(0.0),
+            egui::TextStyle::Heading,
+        );
+        ui.painter().galley(
+            egui::pos2(rect.left() + indent, rect.center().y - text.size().y / 2.0),
+            text,
+            visuals.text_color(),
+        );
+        let mut arrow = ui.spacing().icon_rectangles(rect).0;
+        arrow.set_center(egui::pos2(rect.left() + indent / 2.0, rect.center().y));
+        egui::collapsing_header::paint_default_icon(
+            ui,
+            if expanded { 1.0 } else { 0.0 },
+            &response.clone().with_new_rect(arrow),
+        );
+    }
+    response
+}
+
+enum XAxis<'a> {
+    Numeric,
+    Time,
+    LinkedTime(egui::Id, &'a RangeInclusive<f64>),
 }
 
 fn show_pane(
@@ -257,20 +344,18 @@ fn show_pane(
     plots: &PlotState,
     pane: &PlotPane,
     plot_id: egui::Id,
-    temporal: bool,
-    time_link: Option<&(egui::Id, RangeInclusive<f64>)>,
-    height: Option<f32>,
+    axis: XAxis<'_>,
+    height: f32,
+    allow_scroll: bool,
 ) {
-    ui.add(egui::Label::new(egui::RichText::new(&pane.title).heading()).truncate());
+    let temporal = !matches!(axis, XAxis::Numeric);
     let width = ui.available_width();
     let mut plot = Plot::new(plot_id)
         .id(plot_id)
         .legend(Legend::default().position(Corner::LeftTop))
-        .label_formatter(|_| None);
-    if let Some(height) = height {
-        // The scroll area consumes wheel movements when the stack overflows.
-        plot = plot.height(height).allow_scroll(false);
-    }
+        .label_formatter(|_| None)
+        .height(height)
+        .allow_scroll(allow_scroll);
     if temporal {
         plot = plot
             .x_grid_spacer(egui_plot::uniform_grid_spacer(time_grid_steps))
@@ -280,14 +365,14 @@ fn show_pane(
                     .label_spacing(100.0..=130.0),
             ]);
     }
-    if let Some((group, range)) = time_link {
+    if let XAxis::LinkedTime(group, range) = axis {
         plot = plot
-            .link_axis(*group, [true, false])
+            .link_axis(group, [true, false])
             .include_x(*range.start())
             .include_x(*range.end());
     }
     let axis_id = plot_id.with("temporal");
-    let stacked = height.is_some();
+    let stacked = plots.panes().len() > 1;
     let changed_axis = ui.data_mut(|data| {
         let previous = data.get_temp::<(bool, bool)>(axis_id);
         data.insert_temp(axis_id, (temporal, stacked));
@@ -403,6 +488,287 @@ mod tests {
         }
         output.drop_without_applying_deltas();
         (parent, shapes)
+    }
+
+    fn add_pane(plots: &mut PlotState, id: &str) {
+        plots
+            .apply(PlotCommand::PaneAdd {
+                id: id.into(),
+                title: id.into(),
+            })
+            .unwrap();
+    }
+
+    fn click_header(ctx: &egui::Context, plots: &PlotState, height: f32, index: usize) {
+        let (parent, _) = frame(ctx, plots, height, vec![]);
+        let id = pane_plot_id(parent, &plots.panes()[index]).with("header");
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        frame(ctx, plots, height, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                plots,
+                height,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        // Let egui register the new header rectangles after the stack reflows.
+        frame(ctx, plots, height, vec![]);
+        frame(ctx, plots, height, vec![]);
+    }
+
+    fn observation(plots: &mut PlotState, key: &str, seconds: u64, value: f64) {
+        assert!(
+            plots
+                .measurement(Measurement {
+                    key: key.into(),
+                    completed_at_unix_ms: seconds * 1000,
+                    reading: Reading::Value {
+                        value: ScalarValue::Float(value),
+                        unit: "V".into(),
+                    },
+                })
+                .is_empty()
+        );
+    }
+
+    fn bind_curve(plots: &mut PlotState, name: &str, pane: &str) {
+        for command in [
+            PlotCommand::Add {
+                name: name.into(),
+                unit: "V".into(),
+            },
+            PlotCommand::Bind {
+                name: name.into(),
+                key: name.into(),
+            },
+            PlotCommand::SetPane {
+                name: name.into(),
+                id: pane.into(),
+            },
+            PlotCommand::SetColor {
+                name: name.into(),
+                color: Some([229, 115, 115]),
+            },
+        ] {
+            plots.apply(command).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_header_toggles_independently_and_releases_height() {
+        let ctx = egui::Context::default();
+        let mut plots = PlotState::default();
+        add_pane(&mut plots, "power");
+        add_pane(&mut plots, "room");
+        let height = 900.0;
+        frame(&ctx, &plots, height, vec![]);
+        let (parent, _) = frame(&ctx, &plots, height, vec![]);
+        let ids: Vec<_> = plots
+            .panes()
+            .iter()
+            .map(|pane| pane_plot_id(parent, pane))
+            .collect();
+        let plot_rect = |index: usize| {
+            *PlotMemory::load(&ctx, ids[index])
+                .unwrap()
+                .transform()
+                .frame()
+        };
+        let header_rect = |index: usize| ctx.read_response(ids[index].with("header")).unwrap().rect;
+
+        // All three plots exist and are below their respective headings.
+        for index in 0..3 {
+            assert!(header_rect(index).bottom() < plot_rect(index).top());
+        }
+        let initial_main = plot_rect(0);
+        let initial_power = plot_rect(1);
+        click_header(&ctx, &plots, height, 0);
+        assert_eq!(plot_rect(0), initial_main);
+        assert!(plot_rect(1).height() > initial_power.height());
+        assert!(header_rect(1).top() - header_rect(0).bottom() < 12.0);
+        assert!((plot_rect(1).height() - plot_rect(2).height()).abs() < 1.0);
+
+        click_header(&ctx, &plots, height, 1);
+        assert!(plot_rect(2).height() > 2.0 * initial_power.height());
+        let tall_room = plot_rect(2);
+        click_header(&ctx, &plots, height, 2);
+        assert_eq!(plot_rect(2), tall_room);
+        for index in 1..3 {
+            assert!(header_rect(index).top() - header_rect(index - 1).bottom() < 12.0);
+        }
+        click_header(&ctx, &plots, height, 0);
+        assert!(plot_rect(0).height() > 2.0 * initial_main.height());
+        assert_eq!(plot_rect(2), tall_room);
+        assert!(header_rect(2).bottom() <= height);
+    }
+
+    #[test]
+    fn pane_collapse_survives_rename_and_duplicate_add_but_not_replacement() {
+        let ctx = egui::Context::default();
+        let mut plots = PlotState::default();
+        add_pane(&mut plots, "power");
+        let height = 720.0;
+        frame(&ctx, &plots, height, vec![]);
+        let (parent, _) = frame(&ctx, &plots, height, vec![]);
+        let power_id = pane_plot_id(parent, &plots.panes()[1]);
+        let initial = *PlotMemory::load(&ctx, power_id)
+            .unwrap()
+            .transform()
+            .frame();
+        click_header(&ctx, &plots, height, 1);
+        plots
+            .apply(PlotCommand::PaneRename {
+                id: "power".into(),
+                title: "New heading".into(),
+            })
+            .unwrap();
+        add_pane(&mut plots, "power");
+        let (_, shapes) = frame(&ctx, &plots, height, vec![]);
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Text(text)
+            if text.galley.job.text == "New heading"))
+        );
+        assert_eq!(
+            *PlotMemory::load(&ctx, power_id)
+                .unwrap()
+                .transform()
+                .frame(),
+            initial
+        );
+
+        // Both GUI commands can be applied before the next paint.
+        plots
+            .apply(PlotCommand::PaneRemove { id: "power".into() })
+            .unwrap();
+        add_pane(&mut plots, "power");
+        assert_eq!(pane_plot_id(parent, &plots.panes()[1]), power_id);
+        frame(&ctx, &plots, height + 80.0, vec![]);
+        assert!(
+            PlotMemory::load(&ctx, power_id)
+                .unwrap()
+                .transform()
+                .frame()
+                .height()
+                > initial.height()
+        );
+    }
+
+    #[test]
+    fn collapse_skips_plot_and_hover_but_preserves_history_legend_and_y() {
+        let ctx = egui::Context::default();
+        let mut plots = PlotState::default();
+        bind_curve(&mut plots, "Visible", MAIN_PANE);
+        bind_curve(&mut plots, "Hidden", MAIN_PANE);
+        let time = 1_794_565_335;
+        observation(&mut plots, "Visible", time, 25.0);
+        observation(&mut plots, "Hidden", time, 28.0);
+        let (parent, _) = frame(&ctx, &plots, 700.0, vec![]);
+        let id = pane_plot_id(parent, &plots.panes()[0]);
+        let mut memory = PlotMemory::load(&ctx, id).unwrap();
+        let hidden = ItemId::new((&String::from("Hidden"), "V"));
+        memory.hidden_items.insert(hidden);
+        let mut bounds = *memory.bounds();
+        bounds.set_y(&PlotBounds::from_min_max([0.0, 10.0], [1.0, 40.0]));
+        memory.set_bounds(bounds);
+        memory.auto_bounds.y = false;
+        memory.store(&ctx, id);
+        click_header(&ctx, &plots, 700.0, 0);
+        let memory = PlotMemory::load(&ctx, id).unwrap();
+        observation(&mut plots, "Visible", time + 10, 26.0);
+        observation(&mut plots, "Visible", time + 20, 27.0);
+        let (_, shapes) = frame(
+            &ctx,
+            &plots,
+            380.0,
+            vec![egui::Event::PointerMoved(
+                memory
+                    .transform()
+                    .position_from_point(&[time as f64, 25.0].into()),
+            )],
+        );
+        assert_eq!(
+            PlotMemory::load(&ctx, id).unwrap().transform().frame(),
+            memory.transform().frame()
+        );
+        assert!(!shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+            if text.galley.job.text.contains("Visible") || text.galley.job.text.contains("Hidden"))));
+        let curve = &plots.series["Visible"];
+        assert_eq!(curve.points.len(), 3);
+        assert_eq!(curve.key.as_deref(), Some("Visible"));
+        assert_eq!(curve.color(), Some([229, 115, 115]));
+        click_header(&ctx, &plots, 380.0, 0);
+        let reopened = PlotMemory::load(&ctx, id).unwrap();
+        assert_eq!(reopened.bounds().range_y(), 10.0..=40.0);
+        assert!(!reopened.auto_bounds.y);
+        assert!(reopened.hidden_items.contains(&hidden));
+        assert!(reopened.bounds().range_x().contains(&((time + 20) as f64)));
+        let (_, shapes) = frame(&ctx, &plots, 380.0, vec![]);
+        for label in ["Visible [V]", "Hidden [V]"] {
+            assert!(shapes.iter().any(
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.job.text == label)
+            ));
+        }
+    }
+
+    #[test]
+    fn first_time_pane_rejoins_the_latest_x_zoom_from_the_only_open_time_pane() {
+        let ctx = egui::Context::default();
+        let mut plots = PlotState::default();
+        add_pane(&mut plots, "thermal");
+        add_pane(&mut plots, "numeric");
+        bind_curve(&mut plots, "A", MAIN_PANE);
+        bind_curve(&mut plots, "B", "thermal");
+        let time = 1_794_565_335;
+        for offset in [0, 30, 60] {
+            observation(&mut plots, "A", time + offset, 25.0);
+            observation(&mut plots, "B", time + offset + 45, 80.0);
+        }
+        plots
+            .apply(PlotCommand::Point {
+                name: "Manual".into(),
+                time: 5.0,
+                value: 10.0,
+            })
+            .unwrap();
+        plots
+            .apply(PlotCommand::SetPane {
+                name: "Manual".into(),
+                id: "numeric".into(),
+            })
+            .unwrap();
+        let height = 900.0;
+        let (parent, _) = frame(&ctx, &plots, height, vec![]);
+        let memory = |index: usize| {
+            PlotMemory::load(&ctx, pane_plot_id(parent, &plots.panes()[index])).unwrap()
+        };
+        let original = memory(0).bounds().range_x();
+        let numeric = memory(2).bounds().range_x();
+        click_header(&ctx, &plots, height, 0);
+        let pointer = memory(1).transform().frame().center();
+        frame(
+            &ctx,
+            &plots,
+            height,
+            vec![egui::Event::PointerMoved(pointer), egui::Event::Zoom(2.0)],
+        );
+        frame(&ctx, &plots, height, vec![]);
+        let zoomed = memory(1).bounds().range_x();
+        assert_ne!(zoomed, original);
+        assert_eq!(memory(0).bounds().range_x(), original);
+        click_header(&ctx, &plots, height, 0);
+        assert_eq!(memory(0).bounds().range_x(), zoomed);
+        assert_eq!(memory(1).bounds().range_x(), zoomed);
+        assert_eq!(memory(2).bounds().range_x(), numeric);
+        assert!(memory(0).auto_bounds.y);
+        assert!(!memory(1).auto_bounds.y);
     }
 
     #[test]
@@ -637,6 +1003,8 @@ mod tests {
         assert!(memory(0).auto_bounds.y);
         assert!(!memory(1).auto_bounds.y);
 
+        click_header(&ctx, &plots, 690.0, 0);
+        assert!(memory(4).transform().frame().bottom() > 690.0);
         frame(
             &ctx,
             &plots,

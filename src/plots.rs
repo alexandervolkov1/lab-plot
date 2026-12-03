@@ -186,6 +186,8 @@ impl PlotSeries {
 pub struct PlotState {
     pub series: BTreeMap<String, PlotSeries>,
     panes: Arc<Vec<PlotPane>>,
+    pane_generations: BTreeMap<String, u64>,
+    last_pane_generation: u64,
 }
 
 impl Default for PlotState {
@@ -193,6 +195,8 @@ impl Default for PlotState {
         Self {
             series: BTreeMap::new(),
             panes: PlotPane::initial(),
+            pane_generations: BTreeMap::new(),
+            last_pane_generation: 0,
         }
     }
 }
@@ -204,6 +208,11 @@ impl PlotState {
 
     pub(crate) fn pane_snapshot(&self) -> Arc<Vec<PlotPane>> {
         self.panes.clone()
+    }
+
+    /// Distinguish a replacement from the old pane even between GUI frames.
+    pub(crate) fn pane_generation(&self, id: &str) -> u64 {
+        self.pane_generations.get(id).copied().unwrap_or_default()
     }
 
     fn pane_index(&self, id: &str) -> Result<usize, String> {
@@ -266,6 +275,9 @@ impl PlotState {
                 pane_id(&id)?;
                 pane_title(&title)?;
                 if self.panes.iter().all(|pane| pane.id != id) {
+                    self.last_pane_generation += 1;
+                    self.pane_generations
+                        .insert(id.clone(), self.last_pane_generation);
                     Arc::make_mut(&mut self.panes).push(PlotPane { id, title });
                 }
             }
@@ -280,6 +292,7 @@ impl PlotState {
                 }
                 let index = self.pane_index(&id)?;
                 Arc::make_mut(&mut self.panes).remove(index);
+                self.pane_generations.remove(&id);
                 for series in self.series.values_mut().filter(|series| series.pane == id) {
                     series.pane = MAIN_PANE.into();
                 }
