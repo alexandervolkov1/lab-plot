@@ -463,12 +463,7 @@ impl Repl {
                 )),
             ),
         };
-        let saved = if !overwrite && content == self.script.text {
-            self.script.save_as(&path)
-        } else {
-            self.script.write_content(&path, overwrite, &content)
-        };
-        match saved {
+        match self.script.write_content(&path, overwrite, &content) {
             Ok(()) => {
                 replace_editor_text(
                     ctx,

@@ -1,5 +1,8 @@
 (require-builtin steel/time)
 
+;; Requires the lab-server Arduino driver and Designer firmware commands.
+;; Loading the script applies the Designer settings before subscribing.
+
 ;; Server
 (define server "127.0.0.1:7240")
 

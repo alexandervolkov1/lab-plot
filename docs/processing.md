@@ -138,7 +138,7 @@ After data loss a controller remains faulted until an explicit shadow restart, t
 an independent Auto request. Outcome unknown blocks Auto for that server lifetime;
 manual requests retain their explicit operator semantics. Inspect `lab/outputs`.
 
-`(lab/components)` now includes `binding` on every instance. A controller without a
+`(lab/components)` includes `binding` on every instance. A controller without a
 binding (and a filter) returns null, represented as an empty Steel list. A binding
 is an association list such as `(("target" "furnace1/power") ("command_timeout_ms" 1000))`;
 it remains visible in Shadow, Stopped and Fault. Another connected client can inspect
@@ -170,10 +170,10 @@ Run the main suite with `RUST_TEST_THREADS=2` to limit concurrent Steel startup:
 ```powershell
 $env:RUST_TEST_THREADS = '2'
 cargo fmt --check
-cargo check --all-targets
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo test --release
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo test --locked --release
 # Additional contract with the sibling lab-server v0.2.0 checkout
 $env:CARGO_TARGET_DIR = (Join-Path (Get-Location) 'target')
 cargo test --manifest-path tests/server_contract/Cargo.toml

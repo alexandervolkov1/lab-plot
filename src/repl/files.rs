@@ -34,12 +34,9 @@ impl ScriptFile {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save_as(&mut self, path: &Path) -> Result<(), SaveError> {
-        self.save(path, false)
-    }
-
-    pub fn save(&mut self, path: &Path, overwrite: bool) -> Result<(), SaveError> {
-        self.write_content(path, overwrite, &self.text.clone())
+        self.write_content(path, false, &self.text.clone())
     }
 
     /// Stage an alternate buffer without changing editor text on failure.
@@ -97,7 +94,7 @@ mod tests {
         assert!(matches!(script.save_as(&path), Err(SaveError::Conflict)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Zed version");
         assert!(script.dirty());
-        script.save(&path, true).unwrap();
+        script.write_content(&path, true, "local version").unwrap();
         assert!(!script.dirty());
         script.text = "next version".into();
         script.save_as(&path).unwrap(); // Baseline was updated after confirmed overwrite.
@@ -106,7 +103,7 @@ mod tests {
         script.text = "recreated".into();
         assert!(matches!(script.save_as(&path), Err(SaveError::Conflict)));
         assert!(!path.exists());
-        script.save(&path, true).unwrap();
+        script.write_content(&path, true, "recreated").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "recreated");
 
         let other = dir.path().join("other.ss");

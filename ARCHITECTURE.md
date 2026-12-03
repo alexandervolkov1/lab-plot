@@ -29,7 +29,7 @@ Stream loss, stream closure, local overflow, disconnect, connection failure, a n
 
 `PlotState` owns one curve store and an ordered list of pane descriptions. Each curve stores its pane ID and an optional RGB override alongside its original palette index. New curves start in `main`. Removing another pane reassigns its curves to `main`. Moves and color changes update presentation fields in place and preserve history, bindings, and gaps.
 
-Each curve evicts the oldest sample after 10,000 points. The renderer rebuilds segments per frame and scans visible samples on hover. Each pane has a stable plot ID, legend, and independent Y limits. Panes with observation-only history show local time and share X limits. Panes with manual or mixed points and empty panes use separate numeric X axes. The client keeps plot history in memory and renders the retained samples at full resolution. [Integration](src/integration.rs) · [History and bindings](src/plots.rs) · [Time axes and tooltips](src/plot_display.rs)
+Each curve evicts the oldest sample after 10,000 points. Open panes rebuild segments per frame and scan visible samples on hover. Each pane has a stable plot ID, legend, and independent Y limits. Collapsing a pane preserves its history, legend state and Y limits. Panes with observation-only history show local time and share X limits. Their history contributes to the shared auto-fit even when a pane is collapsed. Panes with manual or mixed points and empty panes use separate numeric X axes. The client keeps plot history in memory and renders the retained samples at full resolution. [Integration](src/integration.rs) · [History and bindings](src/plots.rs) · [Time axes and tooltips](src/plot_display.rs)
 
 ## Steel worker and scripts
 

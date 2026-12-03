@@ -218,6 +218,11 @@ five seconds and sets `25 °C`. The bound readouts show sample temperature and
 power. The system block shows progress and the caught wait error or measured
 result. **Cancel scenario** drops the pending wait and preserves the last
 acknowledged configuration. Auto activation remains a separate operator command.
+This demo uses `scenario/start!`, so its hold can outlive the client session.
+If another session is Ready when the hold ends, it can receive the final
+setpoint. Use **Cancel scenario** before disconnecting during the hold. The
+[full Arduino experiment](../README.md#полный-эксперимент-на-виртуальной-печи)
+binds its scenario to the current session.
 
 The opt-in integration test starts its own virtual-only lab-server processes
 on ephemeral ports and drives a minimized headless application over TCP and

@@ -56,12 +56,11 @@ $env:STEEL_LSP_HOME = (Resolve-Path .\steel-lsp).Path
 | Hover | Для внешних имён, объявленных через `#%register-global`, сервер возвращает `null`. |
 | Signature help | Сервер не объявляет `signatureHelpProvider`. Прямой запрос возвращает `-32601 Method not found`. |
 
-Через JSON-RPC проверены `initialize`, `textDocument/didOpen` и ответы
-для `scripts/arduino-start.scm`, `scripts/arduino-pid-control.scm`,
-`scripts/live-indicators-demo.scm` и `scripts/scenario-thermal-demo.scm`.
-Для этих файлов сервер вернул пустые списки диагностик. В контрольном файле
-вызовы `lab/status`, `plot/add!`, `ui/show!` и `scenario/status`
-распознаны, единственная диагностика относится к `nonexistent-function`.
+Через JSON-RPC проверены `initialize` и `textDocument/didOpen`
+для всех примеров `scripts/*.scm`, включая `arduino-experiment.scm`.
+С проектным реестром сервер вернул пустые списки диагностик. В контрольном
+файле вызовы `lab/status` и `scenario/start-connected!` распознаны.
+Единственная диагностика относится к `nonexistent-function`.
 
 ## Добавление функции
 
