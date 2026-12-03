@@ -14,7 +14,7 @@ use steel::{
 };
 
 use lab_plot::{
-    integration::ControlSender,
+    integration::{ConnectionId, ControlSender},
     steel_api::{exact_u64, scalar},
 };
 
@@ -106,9 +106,18 @@ enum State {
     Cancelled(u64),
 }
 
+#[derive(Clone, Copy, Default)]
+enum ScenarioScope {
+    #[default]
+    Independent,
+    Connected(ConnectionId),
+}
+
 #[derive(Default)]
 struct Registry {
     state: State,
+    scope: ScenarioScope,
+    uncertain: Option<String>,
     last_scenario: u64,
     last_suspension: u64,
     measurements: Option<ControlSender>,
@@ -151,6 +160,7 @@ impl Runtime {
         let mut native = BuiltInModule::new("scenario-runtime");
         native
             .register_fn("schedule!", schedule)
+            .register_fn("schedule-connected!", schedule_connected)
             .register_fn("install-exit!", install_exit)
             .register_fn("take-exit!", take_exit)
             .register_fn("prepare-wait!", prepare_wait)
@@ -165,6 +175,7 @@ impl Runtime {
             "entered!",
             "check-scope!",
             "prepare-measurement!",
+            "schedule-connected!",
         ]
         .map(|name| native.get(name.into()));
         let factory = engine
@@ -186,6 +197,7 @@ impl Runtime {
         engine.register_value("scenario/start!", procedures[2].clone());
         engine.register_value("scenario/sleep!", procedures[3].clone());
         engine.register_value("scenario/wait-until!", procedures[4].clone());
+        engine.register_value("scenario/start-connected!", procedures[6].clone());
         engine.register_fn("scenario/status", status);
         engine.register_fn("scenario/cancel!", cancel);
         REGISTRY.with(|slot| {
@@ -217,7 +229,20 @@ impl Runtime {
     }
 
     pub(super) fn next(&self, now: Instant) -> Next {
-        with_registry(|registry| Ok(registry.next(now))).expect("scenario runtime installed")
+        with_registry(|registry| {
+            if matches!(
+                &registry.state,
+                State::Waiting(_)
+                    | State::Scheduled(Scheduled {
+                        committed: true,
+                        ..
+                    })
+            ) {
+                registry.fail_disconnected(None);
+            }
+            Ok(registry.next(now))
+        })
+        .expect("scenario runtime installed")
     }
 
     pub(super) fn cancel_requested(&self) {
@@ -231,6 +256,28 @@ impl Runtime {
     }
 
     pub(super) fn run(&self, engine: &mut Engine, ready: Ready, now: Instant) -> bool {
+        let valid = with_registry(|registry| {
+            if matches!(registry.scope, ScenarioScope::Independent) {
+                return Ok(true);
+            }
+            if let Some(id) = registry.control.pending_cancel() {
+                registry.cancel(Some(id));
+            }
+            let current = match (&registry.state, ready) {
+                (State::Scheduled(scheduled), Ready::Start(id)) => {
+                    scheduled.committed && scheduled.id == id
+                }
+                (State::Waiting(waiting), _) => {
+                    ready.wait_ids() == Some((waiting.id, waiting.suspension.suspension))
+                }
+                _ => false,
+            };
+            Ok(current && !registry.fail_disconnected(None))
+        })
+        .expect("scenario runtime installed");
+        if !valid {
+            return false;
+        }
         if matches!(ready, Ready::Measure { .. }) {
             return self.measure(engine, ready, now);
         }
@@ -240,6 +287,20 @@ impl Runtime {
             return self.resume_measurement(engine, ready, now);
         }
         self.dispatch(engine, ready, now, SteelVal::Void)
+    }
+
+    fn call_in_scope<T>(&self, call: impl FnOnce() -> T) -> (T, Option<String>) {
+        let scope = with_registry(|registry| {
+            Ok(match registry.scope {
+                ScenarioScope::Independent => None,
+                ScenarioScope::Connected(id) => Some((registry.source().clone(), id)),
+            })
+        })
+        .expect("scenario runtime installed");
+        match scope {
+            Some((source, id)) => source.with_connected_session(id, call),
+            None => (call(), None),
+        }
     }
 
     fn measure(&self, engine: &mut Engine, ready: Ready, now: Instant) -> bool {
@@ -273,16 +334,22 @@ impl Runtime {
                     Ok(())
                 })
                 .expect("scenario runtime installed");
-                let result = match engine.call_function_with_args(
-                    self.predicate.value().clone(),
-                    vec![predicate.value().clone(), scalar(value)],
-                ) {
+                let (result, uncertain) = self.call_in_scope(|| {
+                    engine.call_function_with_args(
+                        self.predicate.value().clone(),
+                        vec![predicate.value().clone(), scalar(value)],
+                    )
+                });
+                let result = match result {
                     Ok(SteelVal::BoolV(result)) => Ok(result),
                     Ok(_) => Err("predicate must return a Boolean".into()),
                     Err(error) => Err(format!("predicate failed: {error}")),
                 };
                 with_registry(|registry| {
                     registry.in_predicate = false;
+                    if registry.finish_call(uncertain, result.as_ref().err().map(String::as_str)) {
+                        return Ok(None);
+                    }
                     Ok(registry.latest(ready).and_then(|latest| {
                         latest.confirm(registry.source(), sequence, value, result, Instant::now())
                     }))
@@ -342,7 +409,14 @@ impl Runtime {
             Ready::Measure { .. } => unreachable!("a predicate cannot dispatch a continuation"),
         };
         // The consumed root stays live throughout this call, including errors.
-        let result = engine.call_function_with_args(dispatcher.value().clone(), args);
+        let (result, uncertain) =
+            self.call_in_scope(|| engine.call_function_with_args(dispatcher.value().clone(), args));
+        let error = result.as_ref().err().map(ToString::to_string);
+        if with_registry(|registry| Ok(registry.finish_call(uncertain, error.as_deref())))
+            .expect("scenario runtime installed")
+        {
+            return true;
+        }
         let State::Running(running) =
             with_registry(|registry| Ok(std::mem::take(&mut registry.state)))
                 .expect("scenario runtime installed")
@@ -364,7 +438,7 @@ impl Runtime {
                 _ => State::Failed(running.id, "Unexpected scenario dispatcher exit".into()),
             },
             Ok(_) => State::Failed(running.id, "Unexpected scenario dispatcher result".into()),
-            Err(error) => State::Failed(running.id, bounded_text(&error.to_string())),
+            Err(_) => State::Failed(running.id, bounded_text(&error.expect("VM error text"))),
         };
         with_registry(|registry| {
             registry.set_state(state);
@@ -418,6 +492,10 @@ impl Registry {
             State::Completed(..) | State::Failed(..) | State::Cancelled(..)
         )
         .then(Instant::now);
+        if self.finished_at.is_some() {
+            self.scope = ScenarioScope::Independent;
+            self.uncertain = None;
+        }
         self.state = state;
         self.control.publish(self.snapshot());
     }
@@ -438,7 +516,40 @@ impl Registry {
     fn source(&self) -> &ControlSender {
         self.measurements
             .as_ref()
-            .expect("registered measurement wait")
+            .expect("registered measurement wait or connected scenario")
+    }
+
+    fn check_connection(&self) -> Result<(), String> {
+        match self.scope {
+            ScenarioScope::Independent => Ok(()),
+            ScenarioScope::Connected(id) => self.source().check_connected_session(id),
+        }
+    }
+
+    fn fail_disconnected(&mut self, detail: Option<&str>) -> bool {
+        let id = match &self.state {
+            State::Scheduled(s) => s.id,
+            State::Running(r) => r.id,
+            State::Waiting(w) => w.id,
+            _ => return false,
+        };
+        let Err(error) = self.check_connection() else {
+            return false;
+        };
+        let loss = format!("Connected scenario lost its session: {error}");
+        let error = match self.uncertain.as_deref().or(detail) {
+            Some(detail) => format!("{detail}\n{loss}"),
+            None => loss,
+        };
+        self.set_state(State::Failed(id, bounded_text(&error)));
+        true
+    }
+
+    fn finish_call(&mut self, uncertain: Option<String>, detail: Option<&str>) -> bool {
+        if self.uncertain.is_none() {
+            self.uncertain = uncertain;
+        }
+        self.fail_disconnected(detail)
     }
 
     fn latest(&self, ready: Ready) -> Option<&Latest> {
@@ -509,6 +620,9 @@ impl Registry {
             self.cancel(Some(id));
             return None;
         }
+        if self.fail_disconnected(None) {
+            return None;
+        }
         let (root, slice) = match std::mem::take(&mut self.state) {
             State::Scheduled(scheduled) => (scheduled.thunk, Slice::Executing),
             State::Waiting(waiting) => (waiting.continuation, Slice::Entering),
@@ -570,8 +684,23 @@ fn accepts_arity(procedure: &SteelVal, count: usize) -> bool {
 }
 
 fn schedule(thunk: SteelVal) -> Result<SteelVal, String> {
+    schedule_in_scope(thunk, false)
+}
+
+fn schedule_connected(thunk: SteelVal) -> Result<SteelVal, String> {
+    schedule_in_scope(thunk, true)
+}
+
+fn schedule_in_scope(thunk: SteelVal, connected: bool) -> Result<SteelVal, String> {
+    let name = if connected {
+        "scenario/start-connected!"
+    } else {
+        "scenario/start!"
+    };
     if !accepts_arity(&thunk, 0) {
-        return Err("scenario/start! expects a procedure callable with zero arguments".into());
+        return Err(format!(
+            "{name} expects a procedure callable with zero arguments"
+        ));
     }
     with_registry(|registry| {
         if registry.in_predicate {
@@ -583,7 +712,21 @@ fn schedule(thunk: SteelVal) -> Result<SteelVal, String> {
         ) {
             return Err("A scenario is already active".into());
         }
+        let scope = if connected {
+            let source = registry
+                .measurements
+                .as_ref()
+                .ok_or("client session unavailable")?;
+            ScenarioScope::Connected(
+                source
+                    .connected_session()
+                    .map_err(|error| format!("{name}: {error}"))?,
+            )
+        } else {
+            ScenarioScope::Independent
+        };
         let id = allocate(&mut registry.last_scenario, "Scenario")?;
+        registry.scope = scope;
         registry.started_at = Some(Instant::now());
         registry.set_state(State::Scheduled(Scheduled {
             id,
@@ -746,12 +889,15 @@ impl Registry {
 }
 
 fn entered() -> Result<(), String> {
-    with_registry(|registry| match &mut registry.state {
-        State::Running(running) if matches!(running.slice, Slice::Entering) => {
-            running.slice = Slice::Executing;
-            Ok(())
+    with_registry(|registry| {
+        registry.check_connection()?;
+        match &mut registry.state {
+            State::Running(running) if matches!(running.slice, Slice::Entering) => {
+                running.slice = Slice::Executing;
+                Ok(())
+            }
+            _ => Err("Unexpected scenario continuation entry".into()),
         }
-        _ => Err("Unexpected scenario continuation entry".into()),
     })
 }
 

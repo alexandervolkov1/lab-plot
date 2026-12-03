@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+mod connected;
+pub use connected::ConnectionId;
+
 pub const CONTROL_CAPACITY: usize = 256;
 pub const EVENTS_PER_FRAME: usize = 256;
 pub const JOURNAL_CAPACITY: usize = 200;
@@ -89,13 +92,18 @@ impl Deref for MeasurementView<'_> {
         &self.0.measurements
     }
 }
+type RequestReply = Result<ResponseData, (RequestFailure, String)>;
+
 struct Awaiting {
-    reply: mpsc::SyncSender<Result<ResponseData, String>>,
+    reply: mpsc::SyncSender<RequestReply>,
     missing_reply: RequestFailure,
 }
 impl Awaiting {
-    fn unavailable(&self, reason: &str) -> String {
-        format!("{:?}: {reason}; no automatic retry", self.missing_reply)
+    fn unavailable(&self, reason: &str) -> (RequestFailure, String) {
+        (
+            self.missing_reply,
+            format!("{:?}: {reason}; no automatic retry", self.missing_reply),
+        )
     }
 }
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -178,6 +186,7 @@ impl ControlSender {
         self.connect_endpoint(address.into())
     }
     pub fn connect_endpoint(&self, address: Endpoint) -> Result<bool, String> {
+        connected::reject_connection_change()?;
         let mut bridge = lock(&self.shared);
         Self::capacity(&bridge)?;
         if bridge.phase != Phase::Stopped {
@@ -188,6 +197,7 @@ impl ControlSender {
         Ok(true)
     }
     pub fn disconnect(&self) -> Result<bool, String> {
+        connected::reject_connection_change()?;
         let mut bridge = lock(&self.shared);
         Self::capacity(&bridge)?;
         if matches!(bridge.phase, Phase::Stopped | Phase::Stopping) {
@@ -206,6 +216,7 @@ impl ControlSender {
     /// await GUI acknowledgement or a server reply. Only short Rust locks are used.
     pub fn request(&self, request: Request) -> Result<u64, String> {
         let bridge = lock(&self.shared);
+        let scoped = self.check_scenario_admission(&bridge)?;
         if bridge.closing || bridge.phase != Phase::Ready {
             return Err("Connection is not Ready; request not sent".into());
         }
@@ -214,7 +225,10 @@ impl ControlSender {
             .as_ref()
             .ok_or("Connection unavailable")?
             .request(request)
-            .map_err(|e| format!("Request not accepted: {e:?}"))
+            .map_err(|e| {
+                let prefix = if scoped { "NotSent: " } else { "" };
+                format!("{prefix}Request not accepted: {e:?}")
+            })
     }
 
     /// Called on the Steel worker, never on the eframe thread. Admission and
@@ -225,6 +239,7 @@ impl ControlSender {
         let (tx, rx) = mpsc::sync_channel(1);
         let (key, timeout) = {
             let mut bridge = lock(&self.shared);
+            self.check_scenario_admission(&bridge)?;
             if bridge.closing || bridge.phase != Phase::Ready {
                 return Err("NotSent: connection is not Ready".into());
             }
@@ -247,20 +262,33 @@ impl ControlSender {
             );
             (key, bridge.wait_timeout)
         };
-        match rx.recv_timeout(timeout) {
+        let result = match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
                 let waiter = lock(&self.shared).waiting.remove(&key);
                 // A reply may have won the race with the timeout. It was sent
                 // under the same lock before removing the waiter.
-                if let Ok(result) = rx.try_recv() {
-                    return result;
+                rx.try_recv().unwrap_or_else(|_| {
+                    let reason = "response delivery deadline expired or application closed";
+                    Err(waiter.map_or_else(
+                        || (missing_reply, format!("{missing_reply:?}: {reason}")),
+                        |w| w.unavailable(reason),
+                    ))
+                })
+            }
+        };
+        match result {
+            Ok(data) => {
+                if matches!(&data, ResponseData::Error(e) if e.error == "outcome_unknown") {
+                    connected::remember_uncertain("Server error: outcome_unknown");
                 }
-                let reason = "response delivery deadline expired or application closed";
-                Err(waiter.map_or_else(
-                    || format!("{missing_reply:?}: {reason}"),
-                    |w| w.unavailable(reason),
-                ))
+                Ok(data)
+            }
+            Err((failure, error)) => {
+                if failure == RequestFailure::OutcomeUnknown {
+                    connected::remember_uncertain(&error);
+                }
+                Err(error)
             }
         }
     }
@@ -587,9 +615,9 @@ impl Integration {
                 }
                 ClientEvent::RequestFailed { id, failure } => {
                     if let Some(waiter) = bridge.waiting.remove(&(self.connection, id)) {
-                        let _ = waiter.reply.try_send(Err(format!(
-                            "{failure:?}: connection {}; request {id}",
-                            self.connection
+                        let _ = waiter.reply.try_send(Err((
+                            failure,
+                            format!("{failure:?}: connection {}; request {id}", self.connection),
                         )));
                     }
                     self.record(JournalResult::RequestFailed { id, failure })

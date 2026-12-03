@@ -12,13 +12,14 @@ when defining a global that must change across slices.
 
 | Function | Behavior |
 | --- | --- |
-| `(scenario/start! procedure)` | Schedules a call with zero arguments and returns a new integer ID. A second active scenario raises an error. |
+| `(scenario/start! procedure)` | Schedules an independent call with zero arguments and returns a new integer ID. A second active scenario raises an error. |
+| `(scenario/start-connected! procedure)` | Schedules the same call and captures the current Ready client session at registration. Returns an integer ID. Registration fails if the live client is not Ready. |
 | `(scenario/sleep! milliseconds)` | Suspends the running scenario and returns Void on resume. The duration is a nonnegative exact integer in the Rust `u64` range, and the monotonic deadline must be representable. Zero yields to the scheduler. |
 | `(scenario/wait-until! key predicate max-age-ms timeout-ms)` | Waits for the latest accepted measurement of a confirmed subscription to satisfy a one-argument predicate. Returns its original Integer, Float or Boolean. |
 | `(scenario/status)` | Returns the current scenario status as an association list. |
 | `(scenario/cancel!)` | Returns `#true` if it cancelled a Scheduled or Waiting scenario and `#false` otherwise. |
 
-`scenario/start!` registers a pending start. The worker commits it after the
+Both start functions register a pending start. The worker commits it after the
 containing REPL expression, file evaluation or callback succeeds, then
 dispatches it at a worker boundary. An error in that evaluation cancels its
 pending start and preserves prior side effects. Starts committed by startup
@@ -42,6 +43,37 @@ Scheduled and Waiting can transition to Cancelled. Any terminal state allows a
 new start. The most recent terminal state and its text, capped at 16 KiB, remain
 visible until a new start. Automatic slices leave REPL and callback responses
 to the interactive requests that produced them.
+
+## Connected scenarios
+
+Use `scenario/start-connected!` for work that belongs to one equipment
+session. The captured session stays fixed through every slice and wait.
+Reconnecting creates a new session even when the network address and
+controller are the same. `scenario/start!` remains available for scripts
+whose timers run independently of the connection.
+
+Connection loss fails a connected scenario at a cooperative boundary.
+A waiting scenario releases its continuation on the connection wakeup
+without waiting for its timer deadline. The worker checks the session
+before entering a slice or predicate and again when that call returns.
+Scheme executes cooperatively. A running call must return or yield
+before the worker can finish the scenario.
+
+Every network request made by a connected slice, including requests from
+nested procedures and measurement predicates, is admitted only on its
+captured session. The bridge checks the session and enqueues the request
+under one lock. A rejected request reports `NotSent`. A request already
+admitted retains its normal result, including `OutcomeUnknown` after loss
+of a mutation reply. Catching an exception in Scheme does not keep a
+connected scenario alive after session loss. The terminal error retains
+the first uncertainty observed by that scenario when the session is lost.
+
+`lab/connect!` and `lab/disconnect!` are rejected from a connected slice
+or predicate. REPL expressions and Controls callbacks run in their usual
+context between slices. A cancellation accepted by the worker before
+handling connection loss preserves Cancelled. Once published, a terminal
+state is final. Failure and cancellation preserve already executed effects
+and issue zero compensating commands.
 
 ## Controls
 
@@ -156,7 +188,8 @@ exception marks the scenario Failed.
 A wait binds to the connection and the period of the confirmed subscription.
 Removal, including removal and re-addition between checks, ends that period.
 Disconnect, reconnect, stream loss, stream closure and queue overflow
-invalidate the wait. Timer waits remain connection independent. Cancellation
+invalidate the wait. Timers started by `scenario/start!` remain connection independent.
+For connected scenarios, session loss ends the scenario itself. Cancellation
 leaves subscriptions intact. Measurement processing, plot updates and network
 I/O continue on the Rust side. The worker reads current state after coalesced
 notifications, so reaction is limited by the intake tick and Engine
@@ -194,4 +227,18 @@ WebSocket.
 $env:RUST_TEST_THREADS = '2'
 $env:LAB_PLOT_VIRTUAL_SERVER_EXE = (Resolve-Path ../lab-server/target/debug/lab-server.exe).Path
 cargo test --locked --bin lab-plot thermal_measurement_wait_retunes_auto_over_tcp_and_websocket -- --ignored
+```
+
+The reconnect regressions use the Arduino experiment from the tested
+revision. They run the full script twice for each case, first independently
+to reproduce the write, then with only the start call changed to
+`scenario/start-connected!`. The virtual sample starts warm to reach the
+temperature condition quickly. The 30-second hold and both setpoints are
+unchanged.
+
+```powershell
+$env:LAB_PLOT_TESTED_ARDUINO_SCRIPT = [IO.Path]::GetTempFileName()
+git show 708c58727b70b7455d0867d884f26e178fafaa81:scripts/arduino-experiment.scm |
+    Set-Content -Encoding utf8 -LiteralPath $env:LAB_PLOT_TESTED_ARDUINO_SCRIPT
+cargo test --locked --bin lab-plot arduino_timer_reconnect -- --ignored --nocapture
 ```

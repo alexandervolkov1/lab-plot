@@ -41,6 +41,7 @@
 (#%register-global "scenario/cancel!")
 (#%register-global "scenario/sleep!")
 (#%register-global "scenario/start!")
+(#%register-global "scenario/start-connected!")
 (#%register-global "scenario/status")
 (#%register-global "scenario/wait-until!")
 

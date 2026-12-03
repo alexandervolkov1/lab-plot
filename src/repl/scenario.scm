@@ -1,5 +1,5 @@
 (lambda (schedule! install-exit! take-exit! prepare-wait! entered! check-scope!
-         prepare-measurement!)
+         prepare-measurement! schedule-connected!)
   (define (leave! result)
     (let ((exit (take-exit!)))
       (exit result)))
@@ -31,6 +31,11 @@
         (schedule! thunk)
         (error "scenario/start! expects a procedure callable with zero arguments")))
 
+  (define (start-connected! thunk)
+    (if (and (procedure? thunk) (not (continuation? thunk)))
+        (schedule-connected! thunk)
+        (error "scenario/start-connected! expects a procedure callable with zero arguments")))
+
   (define (sleep! milliseconds)
     (prepare-wait! milliseconds)
     (call/cc (lambda (continuation) (leave! (list #f continuation))))
@@ -45,4 +50,4 @@
       (entered!)
       (if (car result) (cadr result) (error (cadr result)))))
 
-  (list dispatch resume start! sleep! wait-until! check))
+  (list dispatch resume start! sleep! wait-until! check start-connected!))

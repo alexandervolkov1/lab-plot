@@ -40,6 +40,7 @@ fn steel_lsp_globals_match_the_application_engine() {
         .difference(&builtins)
         .map(String::as_str)
         .collect();
+    assert_eq!(application.len(), 59);
 
     let mut lsp = BTreeSet::new();
     for (index, line) in include_str!("../../../steel-lsp/globals.scm")
@@ -482,7 +483,7 @@ fn demo_buttons_run_with_real_timers_and_report_the_local_result() {
 }
 
 #[test]
-fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
+fn minimized_gui_drains_measurements_during_a_connected_scenario_slice_and_wait() {
     use crate::{
         LabPlot,
         test_support::{hello, mock, read, send, until_closed},
@@ -516,11 +517,15 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
             json!({"id":3,"status":"ok","key":"power","value":12,
                                 "unit":"%","completed_at_unix_ms":0}),
         );
+        for id in [4, 5] {
+            assert_eq!(read(&mut reader), json!({"id":id,"op":"ping"}));
+            send(&mut reader, json!({"id":id,"status":"ok"}));
+        }
         send_sample.recv_timeout(WAIT).unwrap();
         send(&mut reader, measurement(2));
         assert_eq!(
             read(&mut reader),
-            json!({"id":4,"op":"set","key":"power","value":12})
+            json!({"id":6,"op":"set","key":"power","value":12})
         );
         reader
             .get_mut()
@@ -559,10 +564,10 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
         (plot/bind! "Curve" "signal")
         (lab/subscribe! '("signal"))
         (ui/panel-add! "p" "Scenario")
-        (ui/button-add! "p" "status" "Status" scenario/status)
+        (ui/button-add! "p" "status" "Status" (lambda () (lab/ping) (scenario/status)))
         (ui/readout-add! "p" "live" "Live voltage" "manual")
         (ui/bind! "p" "live" "signal" 5000)
-        (scenario/start! (lambda () (let ((power (lab/get "power")))
+        (scenario/start-connected! (lambda () (let ((power (lab/get "power")))
                                      (scenario/sleep! 60000) power)))
     "#,
     );
@@ -591,7 +596,7 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
         lab_plot::integration::IndicatorMeasurements::Ready(entries)
             if entries["signal"].as_ref().unwrap().sequence == 1));
     respond.send(()).unwrap();
-    submit(&mut app.repl, "(scenario/status)");
+    submit(&mut app.repl, "(lab/ping) (scenario/status)");
     pump(&mut app, &|app| !app.repl.is_busy());
     assert!(app.repl.last_output.contains("waiting"));
     let callback = app.connection.controls.panels[0].controls[0]
@@ -627,7 +632,12 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
     submit(
         &mut app.repl,
         r#"
-        (scenario/start! (lambda () (lab/set! "power" 12) (error "unexpected suffix")))
+        (define caught (box #f))
+        (scenario/start-connected! (lambda ()
+          (call-with-exception-handler
+            (lambda (e) (set-box! caught (to-string e)))
+            (lambda () (lab/set! "power" 12)))
+          42))
     "#,
     );
     pump(&mut app, &|app| !app.repl.is_busy());
@@ -639,6 +649,9 @@ fn minimized_gui_drains_measurements_during_a_scenario_slice_and_its_wait() {
         "{}",
         app.repl.last_output
     );
+    submit(&mut app.repl, "(unbox caught)");
+    pump(&mut app, &|app| !app.repl.is_busy());
+    assert!(app.repl.last_output.contains("OutcomeUnknown"));
     app.connection.begin_close();
     pump(&mut app, &|app| app.connection.is_closed());
     server.join().unwrap();

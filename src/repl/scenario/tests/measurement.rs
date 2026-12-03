@@ -16,6 +16,8 @@ use crate::{
 
 use super::*;
 
+mod connected;
+
 enum Peer {
     Ack(&'static str, Vec<String>),
     Frames(Vec<Value>),
