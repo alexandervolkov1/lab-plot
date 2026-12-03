@@ -22,6 +22,7 @@ enum Peer {
     Ack(&'static str, Vec<String>),
     Frames(Vec<Value>),
     Eof,
+    DropSetReply,
     Finish,
 }
 
@@ -58,7 +59,13 @@ impl Wire {
                             frames.into_iter().map(|item| format!("{item}\n")).collect();
                         reader.get_mut().write_all(batch.as_bytes()).unwrap();
                     }
-                    Peer::Eof => {
+                    Peer::Eof | Peer::DropSetReply => {
+                        if matches!(action, Peer::DropSetReply) {
+                            assert_eq!(
+                                read(&mut reader),
+                                json!({"id":3,"op":"set","key":"x","value":10})
+                            );
+                        }
                         reader
                             .get_mut()
                             .shutdown(std::net::Shutdown::Write)
@@ -89,7 +96,7 @@ impl Wire {
 
     fn reconnect(mut self) -> Self {
         self.conn.sender().disconnect().unwrap();
-        self.tx.send(Peer::Finish).unwrap();
+        let _ = self.tx.send(Peer::Finish);
         self.pump(|c| c.phase() == Phase::Stopped);
         self.task.join().unwrap();
         let (address, tx, task) = Self::peer();

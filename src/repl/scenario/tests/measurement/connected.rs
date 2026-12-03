@@ -197,6 +197,60 @@ fn connected_cancel_sends_nothing_and_a_later_loss_cannot_replace_it() {
 }
 
 #[test]
+fn connected_cancelled_predicate_cannot_leak_uncertainty_to_the_next_scenario() {
+    let mut wire = Wire::new(ClientOptions::default());
+    wire.subscription(true);
+    let mut f = wire.fixture();
+    register_lab_functions(&mut f.engine, wire.conn.sender());
+    let observed = Arc::new(Mutex::new(None));
+    let recorded = observed.clone();
+    f.engine.register_fn("record-error", move |error: String| {
+        *recorded.lock().unwrap() = Some(error);
+    });
+    f.eval(
+        r#"(scenario/start-connected! (lambda ()
+          (scenario/wait-until! "x"
+            (lambda (_)
+              (unless (scenario/cancel!) (error "cancel rejected"))
+              (call-with-exception-handler
+                (lambda (error) (record-error (to-string error)) #f)
+                (lambda () (lab/set! "x" 10))))
+            5000 20000)))"#,
+    )
+    .unwrap();
+    f.step();
+    wire.value(json!(31), 10);
+    let task = thread::spawn(move || {
+        wire.tx.send(Peer::DropSetReply).unwrap();
+        wire.pump(|conn| conn.phase() == Phase::Stopped);
+        wire.reconnect()
+    });
+    f.step();
+    let wire = task.join().unwrap();
+    assert_eq!(f.field("state"), "cancelled");
+    assert!(
+        observed
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|error| error.contains("OutcomeUnknown"))
+    );
+    let cancelled_uncertainty = with_registry(|registry| Ok(registry.uncertain.clone())).unwrap();
+
+    f.eval("(scenario/start-connected! (lambda () (scenario/sleep! 3600000)))")
+        .unwrap();
+    f.step();
+    wire.conn.sender().disconnect().unwrap();
+    assert_eq!(f.runtime.next(Instant::now()), Next::Idle);
+    assert_eq!(f.field("state"), "failed");
+    let error = f.field("error");
+    assert!(error.contains("lost its session"), "{error}");
+    assert!(!error.contains("OutcomeUnknown"), "{error}");
+    assert_eq!(cancelled_uncertainty, None);
+    wire.finish();
+}
+
+#[test]
 fn replaced_session_rejects_both_request_paths_after_slice_entry_even_if_caught() {
     let wire = Wire::new(ClientOptions::default());
     let mut f = wire.fixture();

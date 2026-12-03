@@ -546,6 +546,10 @@ impl Registry {
     }
 
     fn finish_call(&mut self, uncertain: Option<String>, detail: Option<&str>) -> bool {
+        // A measurement predicate can cancel its scenario before returning.
+        if !matches!(self.state, State::Running(_) | State::Waiting(_)) {
+            return false;
+        }
         if self.uncertain.is_none() {
             self.uncertain = uncertain;
         }
@@ -727,6 +731,7 @@ fn schedule_in_scope(thunk: SteelVal, connected: bool) -> Result<SteelVal, Strin
         };
         let id = allocate(&mut registry.last_scenario, "Scenario")?;
         registry.scope = scope;
+        registry.uncertain = None;
         registry.started_at = Some(Instant::now());
         registry.set_state(State::Scheduled(Scheduled {
             id,
