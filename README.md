@@ -94,6 +94,36 @@ REPL и Controls. В системном блоке Controls видны сост�
 подпиской. Пример для виртуальной печи показывает ожидание температуры,
 выдержку и смену уставки. [Настройка и запуск](docs/scenarios.md#virtual-furnace-demo)
 
+### Полный эксперимент на виртуальной печи
+
+Запустите lab-server v0.2.0 с `examples/virtual-plant.toml` и загрузите
+скрипт. Для WebSocket укажите в `server-address`
+`ws://127.0.0.1:7241/application/v1` перед загрузкой.
+
+```powershell
+lab-plot.exe --preload-script scripts/arduino-experiment.scm
+```
+
+В REPL выполните `(initialize!)`, дождитесь показаний, затем явно включите
+**Auto mode** и нажмите **Start experiment**. Программа задаёт 35 °C, ждёт
+достижения образцом 30 °C до 300 секунд, выдерживает 30 секунд и задаёт 25 °C.
+Перед отключением или сменой сервера отмените активный сценарий в Controls.
+Отмена сохраняет подтверждённые команды. **Power off** отдельно освобождает
+выход и записывает нулевую мощность.
+
+Для испытания **Save configuration** используйте временную копию конфигурации
+с внешним TOML эксперимента, например `examples/virtual-plant-external.toml`.
+[Скрипт](scripts/arduino-experiment.scm) · [Steel API](docs/steel-api.md)
+
+Интеграционные тесты запускают временные виртуальные печи на свободных
+портах. Укажите путь к собранному lab-server v0.2.0 в
+`LAB_PLOT_VIRTUAL_SERVER_EXE` и выполните:
+
+```powershell
+$env:RUST_TEST_THREADS = '2'
+cargo test --locked --bin lab-plot virtual_plant -- --ignored --nocapture
+```
+
 ### Диагностика соединения и сервера
 
 `(lab/status)` читает локальную фазу соединения. После перехода в Ready

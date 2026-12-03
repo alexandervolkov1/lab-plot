@@ -9,12 +9,56 @@ use lab_plot::{integration::Phase, tcp_client::Endpoint};
 use super::*;
 use crate::LabPlot;
 
-struct VirtualServer(Child);
+mod arduino_experiment;
+
+struct VirtualServer {
+    child: Child,
+    logging: Option<thread::JoinHandle<()>>,
+}
+
+impl VirtualServer {
+    fn start(config: &std::path::Path, ws: bool) -> (Self, String) {
+        let exe = std::env::var_os("LAB_PLOT_VIRTUAL_SERVER_EXE")
+            .expect("set LAB_PLOT_VIRTUAL_SERVER_EXE to the lab-server executable");
+        let mut server = Self {
+            child: Command::new(exe)
+                .arg("--config")
+                .arg(config)
+                .current_dir(config.parent().unwrap())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            logging: None,
+        };
+        let stdout = server.child.stdout.take().unwrap();
+        let (output, lines) = mpsc::channel();
+        server.logging = Some(thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = output.send(line);
+            }
+        }));
+        let prefix = if ws {
+            "WebSocket server listening on "
+        } else {
+            "TCP server listening on "
+        };
+        loop {
+            let line = lines.recv_timeout(WAIT).unwrap();
+            if let Some(address) = line.strip_prefix(prefix) {
+                return (server, address.to_owned());
+            }
+        }
+    }
+}
 
 impl Drop for VirtualServer {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(logging) = self.logging.take() {
+            let _ = logging.join();
+        }
     }
 }
 
@@ -51,42 +95,12 @@ command_timeout_ms = 1000
 #[test]
 #[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE pointing to lab-server v0.2.0"]
 fn thermal_measurement_wait_retunes_auto_over_tcp_and_websocket() {
-    let exe = std::env::var_os("LAB_PLOT_VIRTUAL_SERVER_EXE")
-        .expect("set LAB_PLOT_VIRTUAL_SERVER_EXE to the lab-server executable");
     for ws in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("virtual.toml");
         std::fs::write(&config, CONFIG).unwrap();
-        let mut server = VirtualServer(
-            Command::new(&exe)
-                .arg("--config")
-                .arg(config)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let stdout = server.0.stdout.take().unwrap();
-        let (output, lines) = mpsc::channel();
-        let logging = thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = output.send(line);
-            }
-        });
-        let prefix = if ws {
-            "WebSocket server listening on "
-        } else {
-            "TCP server listening on "
-        };
-        let endpoint: Endpoint = loop {
-            let line = lines.recv_timeout(WAIT).unwrap();
-            if let Some(address) = line.strip_prefix(prefix) {
-                break address.parse().unwrap();
-            }
-        };
-        check_plant(endpoint);
-        drop(server);
-        logging.join().unwrap();
+        let (_server, endpoint) = VirtualServer::start(&config, ws);
+        check_plant(endpoint.parse().unwrap());
     }
 }
 
