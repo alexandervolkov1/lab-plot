@@ -229,16 +229,13 @@ $env:LAB_PLOT_VIRTUAL_SERVER_EXE = (Resolve-Path ../lab-server/target/debug/lab-
 cargo test --locked --bin lab-plot thermal_measurement_wait_retunes_auto_over_tcp_and_websocket -- --ignored
 ```
 
-The reconnect regressions use the Arduino experiment from the tested
-revision. They run the full script twice for each case, first independently
-to reproduce the write, then with only the start call changed to
-`scenario/start-connected!`. The virtual sample starts warm to reach the
-temperature condition quickly. The 30-second hold and both setpoints are
-unchanged.
+The reconnect regressions run the bundled Arduino experiment to check that
+session loss prevents the cooling setpoint from reaching the replacement
+session. A separate run substitutes `scenario/start!` in a test copy to
+reproduce the independent scenario's write after reconnecting. The virtual
+sample starts warm to reach the temperature condition quickly. Both runs
+use the script's 30-second hold and original setpoints.
 
 ```powershell
-$env:LAB_PLOT_TESTED_ARDUINO_SCRIPT = [IO.Path]::GetTempFileName()
-git show 708c58727b70b7455d0867d884f26e178fafaa81:scripts/arduino-experiment.scm |
-    Set-Content -Encoding utf8 -LiteralPath $env:LAB_PLOT_TESTED_ARDUINO_SCRIPT
 cargo test --locked --bin lab-plot arduino_timer_reconnect -- --ignored --nocapture
 ```

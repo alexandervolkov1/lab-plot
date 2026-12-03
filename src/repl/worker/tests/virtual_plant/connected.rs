@@ -2,28 +2,23 @@ use super::super::super::super::scenario_control::{ScenarioState, ScenarioWait};
 use super::*;
 
 #[test]
-#[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE and LAB_PLOT_TESTED_ARDUINO_SCRIPT"]
+#[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE pointing to lab-server v0.2.0"]
 fn arduino_timer_reconnect_same_tcp_server() {
     check_reconnect(false, false);
 }
 
 #[test]
-#[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE and LAB_PLOT_TESTED_ARDUINO_SCRIPT"]
+#[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE pointing to lab-server v0.2.0"]
 fn arduino_timer_reconnect_to_another_websocket_server() {
     check_reconnect(true, true);
 }
 
 fn check_reconnect(ws: bool, different_server: bool) {
-    let path = std::env::var_os("LAB_PLOT_TESTED_ARDUINO_SCRIPT")
-        .expect("extract scripts/arduino-experiment.scm from 708c587 first");
-    let original = std::fs::read_to_string(path).unwrap();
-    assert_eq!(original.matches("(scenario/start! experiment!)").count(), 1);
-    let connected = original.replace(
-        "(scenario/start! experiment!)",
-        "(scenario/start-connected! experiment!)",
-    );
+    const CONNECTED_START: &str = "(scenario/start-connected! experiment!)";
+    assert_eq!(ARDUINO_SCRIPT.matches(CONNECTED_START).count(), 1);
+    let independent = ARDUINO_SCRIPT.replace(CONNECTED_START, "(scenario/start! experiment!)");
 
-    for (script, bound) in [(&original, false), (&connected, true)] {
+    for (script, bound) in [(ARDUINO_SCRIPT, true), (independent.as_str(), false)] {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("virtual.toml");
         // Start with a warm virtual plant so a real sample satisfies 30 °C
@@ -166,11 +161,11 @@ impl Gui {
         }
     }
 
-    fn connect(&mut self, endpoint: Endpoint) {
+    fn connect(&mut self, endpoint: String) {
         self.app
             .connection
             .sender()
-            .connect_endpoint(endpoint)
+            .connect_endpoint(endpoint.parse().unwrap())
             .unwrap();
         self.until(WAIT, |app| app.connection.phase() == Phase::Ready);
     }

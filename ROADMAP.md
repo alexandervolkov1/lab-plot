@@ -15,6 +15,7 @@
 - Steel exposes `lab/ping`, `lab/server-status`, and `lab/save!`. Contracts with lab-server v0.2.0 cover diagnostics and saving an external experiment over TCP and WebSocket. WSS needs an external TLS endpoint in front of the server's loopback WS listener. [Client diagnostics](README.md#диагностика-соединения-и-сервера) · [Saving experiments](docs/processing.md#saving-an-external-experiment)
 - The Steel API has a reference and a project-local language server registry for Zed. A test compares the registry with the names installed in the Engine. [Steel API](docs/steel-api.md) · [Language server](docs/steel-lsp.md)
 - A connected scenario binds to one Ready client session at registration and fails on session loss. The bridge guards request admission against session replacement. [Connected scenarios](docs/scenarios.md#connected-scenarios)
+- The bundled Arduino experiment uses a connected scenario and rechecks PID incarnation and output authority generation after the hold. Virtual furnace tests cover live tuning, cancellation, lost replies, reconnects and headless logic with the root viewport marked minimized. [Arduino experiment](README.md#полный-эксперимент-на-виртуальной-печи)
 
 ## Priorities
 

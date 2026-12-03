@@ -10,7 +10,10 @@ use lab_plot::{integration::Phase, tcp_client::Endpoint};
 use super::*;
 use crate::LabPlot;
 
+mod arduino_experiment;
 mod connected;
+
+const ARDUINO_SCRIPT: &str = include_str!("../../../../scripts/arduino-experiment.scm");
 
 struct VirtualServer {
     child: Child,
@@ -18,13 +21,14 @@ struct VirtualServer {
 }
 
 impl VirtualServer {
-    fn start(config: &Path, ws: bool) -> (Self, Endpoint) {
+    fn start(config: &Path, ws: bool) -> (Self, String) {
         let exe = std::env::var_os("LAB_PLOT_VIRTUAL_SERVER_EXE")
             .expect("set LAB_PLOT_VIRTUAL_SERVER_EXE to the lab-server executable");
         let mut server = Self {
             child: Command::new(exe)
                 .arg("--config")
                 .arg(config)
+                .current_dir(config.parent().unwrap())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -46,7 +50,7 @@ impl VirtualServer {
         loop {
             let line = lines.recv_timeout(WAIT).unwrap();
             if let Some(address) = line.strip_prefix(prefix) {
-                return (server, address.parse().unwrap());
+                return (server, address.to_owned());
             }
         }
     }
@@ -57,7 +61,7 @@ impl Drop for VirtualServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(logging) = self.logging.take() {
-            logging.join().unwrap();
+            let _ = logging.join();
         }
     }
 }
@@ -100,7 +104,7 @@ fn thermal_measurement_wait_retunes_auto_over_tcp_and_websocket() {
         let config = dir.path().join("virtual.toml");
         std::fs::write(&config, CONFIG).unwrap();
         let (_server, endpoint) = VirtualServer::start(&config, ws);
-        check_plant(endpoint);
+        check_plant(endpoint.parse().unwrap());
     }
 }
 

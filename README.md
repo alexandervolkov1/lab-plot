@@ -97,6 +97,43 @@ REPL и Controls. В системном блоке Controls видны сост�
 подпиской. Пример для виртуальной печи показывает ожидание температуры,
 выдержку и смену уставки. [Настройка и запуск](docs/scenarios.md#virtual-furnace-demo)
 
+### Полный эксперимент на виртуальной печи
+
+Запустите lab-server v0.2.0 с `examples/virtual-plant.toml` и загрузите
+скрипт. Для WebSocket укажите в `server-address`
+`ws://127.0.0.1:7241/application/v1` перед загрузкой.
+
+```powershell
+lab-plot.exe --preload-script scripts/arduino-experiment.scm
+```
+
+В REPL выполните `(initialize!)`, дождитесь показаний, затем явно включите
+**Auto mode** и нажмите **Start experiment**. Программа задаёт 35 °C, ждёт
+достижения образцом 30 °C до 300 секунд, выдерживает 30 секунд и задаёт 25 °C.
+Сценарий привязан к текущей Ready-сессии. При её потере он завершается ошибкой
+и не продолжает работу после переподключения. Перед сменой уставки после выдержки
+скрипт проверяет владельца выхода, incarnation контроллера и generation разрешения.
+Отмена в Controls сохраняет подтверждённые команды. **Power off** отдельно
+освобождает выход и записывает нулевую мощность.
+
+В Auto поля `setpoint`, `kp`, `ki` и `kd` доступны согласно политике `live`
+из дескриптора PID. Каждая правка отправляется через `lab/parameter-set!`.
+Сервер сохраняет владение выходом, а поле ручной мощности остаётся заблокированным.
+
+Для испытания **Save configuration** используйте временную копию конфигурации
+с внешним TOML эксперимента, например `examples/virtual-plant-external.toml`.
+[Скрипт](scripts/arduino-experiment.scm) · [Steel API](docs/steel-api.md)
+
+Интеграционные тесты запускают временные виртуальные печи на свободных
+портах. Из корня lab-plot укажите путь к собранному lab-server v0.2.0
+и запустите проверки:
+
+```powershell
+$env:RUST_TEST_THREADS = '2'
+$env:LAB_PLOT_VIRTUAL_SERVER_EXE = (Resolve-Path ../lab-server/target/debug/lab-server.exe).Path
+cargo test --locked --bin lab-plot virtual_plant -- --ignored --nocapture
+```
+
 ### Диагностика соединения и сервера
 
 `(lab/status)` читает локальную фазу соединения. После перехода в Ready
