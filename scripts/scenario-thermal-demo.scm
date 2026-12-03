@@ -22,7 +22,7 @@
 
 (define (thermal-start!)
   (lab/subscribe! (list thermal-sample thermal-power))
-  (scenario/start! thermal-experiment!))
+  (scenario/start-connected! thermal-experiment!))
 
 (plot/add! "Virtual sample" "degC")
 (plot/bind! "Virtual sample" thermal-sample)

@@ -218,20 +218,21 @@ five seconds and sets `25 °C`. The bound readouts show sample temperature and
 power. The system block shows progress and the caught wait error or measured
 result. **Cancel scenario** drops the pending wait and preserves the last
 acknowledged configuration. Auto activation remains a separate operator command.
-This demo uses `scenario/start!`, so its hold can outlive the client session.
-If another session is Ready when the hold ends, it can receive the final
-setpoint. Use **Cancel scenario** before disconnecting during the hold. The
-[full Arduino experiment](../README.md#полный-эксперимент-на-виртуальной-печи)
-binds its scenario to the current session.
+The demo uses `scenario/start-connected!` to bind the run to the current
+Ready session. Losing that session during the wait or hold fails the run.
+A replacement session receives no final setpoint from the failed run.
+The server retains the last acknowledged setpoint.
 
-The opt-in integration test starts its own virtual-only lab-server processes
-on ephemeral ports and drives a minimized headless application over TCP and
-WebSocket.
+The opt-in tests start virtual-only lab-server processes on ephemeral ports.
+The measurement-wait test drives a minimized headless application over TCP
+and WebSocket. The demo regression uses the registered **Start** button, drops
+the TCP session during the hold and reconnects to a second server over WebSocket.
 
 ```powershell
 $env:RUST_TEST_THREADS = '2'
 $env:LAB_PLOT_VIRTUAL_SERVER_EXE = (Resolve-Path ../lab-server/target/debug/lab-server.exe).Path
 cargo test --locked --bin lab-plot thermal_measurement_wait_retunes_auto_over_tcp_and_websocket -- --ignored
+cargo test --locked --bin lab-plot thermal_demo_start_stops_on_session_loss_during_hold -- --ignored
 ```
 
 The reconnect regressions run the bundled Arduino experiment to check that

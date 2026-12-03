@@ -3,6 +3,74 @@ use super::*;
 
 #[test]
 #[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE pointing to lab-server v0.2.0"]
+fn thermal_demo_start_stops_on_session_loss_during_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("virtual.toml");
+    // Reach the demo's 22 °C threshold on the first observation.
+    let plant = CONFIG.replace(
+        "seed = 42",
+        "seed = 42\n[virtual_ports.options.initial_state]\nheater_temp = 24.0\nsample_temp = 24.0\nroom_temp = 24.0",
+    );
+    std::fs::write(&config, plant).unwrap();
+    let (first, original) = VirtualServer::start(&config, false);
+    let (_second, replacement) = VirtualServer::start(&config, true);
+
+    let mut gui = Gui::new();
+    gui.connect(original);
+    gui.eval(include_str!(
+        "../../../../../scripts/scenario-thermal-demo.scm"
+    ));
+    gui.eval(
+        r#"
+        (define (field fields key) (cadr (assoc key fields)))
+        (define (pid-instance snapshot) (car (field snapshot "instances")))
+        (define (revision) (field (lab/components) "revision"))
+        (lab/subscribe! '("processing/loop/output"))
+        "#,
+    );
+    gui.wait_for_proposal();
+    gui.eval(r#"(lab/controller-state! "loop" "auto" (revision))"#);
+    gui.invoke("thermal-scenario", "start", CallbackArgs::None);
+    gui.until(WAIT, |app| {
+        matches!(
+            app.repl.scenario_view().0.state,
+            ScenarioState::Waiting(ScenarioWait::Timer(_))
+        )
+    });
+    let ScenarioState::Waiting(ScenarioWait::Timer(hold_end)) =
+        gui.app.repl.scenario_view().0.state
+    else {
+        unreachable!();
+    };
+    assert_eq!(gui.eval(PID_SETPOINT), "35.0");
+    let old_id = gui.app.connection.connection;
+    drop(first);
+    gui.until(WAIT, |app| {
+        app.connection.phase() == Phase::Stopped
+            && matches!(app.repl.scenario_view().0.state, ScenarioState::Failed(_))
+    });
+    assert!(gui.app.repl.scenario_view().0.finished_at.unwrap() < hold_end);
+
+    gui.connect(replacement);
+    assert_ne!(gui.app.connection.connection, old_id);
+    let replacement_revision = gui.eval("(revision)");
+    assert!(
+        Instant::now() < hold_end,
+        "reconnect must precede timer expiration"
+    );
+    gui.until(WAIT, |_| {
+        Instant::now() >= hold_end + Duration::from_millis(200)
+    });
+    assert!(gui.eval("(scenario/status)").contains("lost its session"));
+    assert_eq!(gui.eval(PID_SETPOINT), "20.0");
+    assert_eq!(gui.eval("(revision)"), replacement_revision);
+
+    gui.app.connection.begin_close();
+    gui.until(WAIT, |app| app.connection.is_closed());
+}
+
+#[test]
+#[ignore = "requires LAB_PLOT_VIRTUAL_SERVER_EXE pointing to lab-server v0.2.0"]
 fn arduino_timer_reconnect_same_tcp_server() {
     check_reconnect(false, false);
 }
