@@ -927,6 +927,8 @@ fn code_editor(
 mod tests {
     use super::*;
 
+    const ENGINE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
     #[test]
     fn preload_files_run_once_in_order_and_share_repl_engine_and_module_paths() {
         let dir = tempfile::tempdir().unwrap();
@@ -979,18 +981,25 @@ mod tests {
         .unwrap();
         let mut app = crate::LabPlot::new(vec![path]);
         let ctx = egui::Context::default();
-        let deadline = std::time::Instant::now() + crate::test_support::WAIT;
+        // A cold Debug Engine must initialize and run the preload before
+        // the connection and REPL operations begin their own deadlines.
+        let preload_deadline = std::time::Instant::now() + ENGINE_WAIT;
         while app.repl.busy || !app.plots.series.contains_key("preloaded") {
             ctx.run_ui(Default::default(), |ui| app.update_ui(ui))
                 .drop_without_applying_deltas();
             assert!(!app.repl_visible);
-            assert!(std::time::Instant::now() < deadline);
+            assert!(
+                std::time::Instant::now() < preload_deadline,
+                "hidden preload did not finish: {}",
+                app.repl.last_output
+            );
             thread::sleep(std::time::Duration::from_millis(5));
         }
         let (address, server) = crate::test_support::mock(|mut socket| {
             crate::test_support::hello(&mut socket);
             crate::test_support::until_closed(&mut socket);
         });
+        let deadline = std::time::Instant::now() + crate::test_support::WAIT;
         app.connection.sender().connect(address).unwrap();
         while app.connection.phase() != lab_plot::integration::Phase::Ready {
             ctx.run_ui(Default::default(), |ui| app.update_ui(ui))
@@ -1001,6 +1010,7 @@ mod tests {
         for visible in [true, false, true] {
             app.repl_visible = visible;
             app.repl.input = "(saved)".into();
+            let deadline = std::time::Instant::now() + crate::test_support::WAIT;
             app.repl.execute_input();
             while app.repl.busy {
                 ctx.run_ui(Default::default(), |ui| app.update_ui(ui))
@@ -1014,6 +1024,7 @@ mod tests {
         }
         assert_eq!(app.repl.history.len(), 7);
         assert_eq!(app.repl.command_history.commands.back().unwrap(), "(saved)");
+        let deadline = std::time::Instant::now() + crate::test_support::WAIT;
         app.connection.begin_close();
         while !app.connection.is_closed() {
             app.connection.update(&mut app.plots);
@@ -1947,7 +1958,7 @@ mod tests {
     }
 
     fn finish(repl: &mut Repl) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + ENGINE_WAIT;
         while repl.busy {
             repl.poll();
             assert!(std::time::Instant::now() < deadline, "Engine timed out");
@@ -2097,7 +2108,7 @@ mod tests {
         let mut connection = Integration::default();
         let tx = connection.sender();
         let mut repl = Repl::new(
-            vec![PathBuf::from("scripts/arduino-control-panels.scm")],
+            vec![PathBuf::from("tests/fixtures/arduino-control-panels.scm")],
             move |engine| {
                 crate::register_lab_functions(engine, tx.clone());
                 crate::register_ui_functions(engine, tx);
@@ -2148,7 +2159,7 @@ mod tests {
         };
         let initial = r#"(equal? (plot/panes) '((("id" "main") ("title" "Measurements"))))"#;
         assert_eq!(eval(initial, &mut repl), "#true");
-        repl.script.text = include_str!("../scripts/arduino-plot-panes.scm").into();
+        repl.script.text = include_str!("../tests/fixtures/arduino-plot-panes.scm").into();
         repl.run_script();
         finish(&mut repl);
         assert!(

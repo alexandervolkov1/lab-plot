@@ -1,7 +1,7 @@
-(require "arduino/config.scm")
-(require "arduino/common.scm")
-(require "arduino/model.scm")
-(require "arduino/interface.scm")
+(require "../../scripts/arduino/config.scm")
+(require "../../scripts/arduino/common.scm")
+(require "../../scripts/arduino/model.scm")
+(require "../../scripts/arduino/interface.scm")
 
 ;; Requires the lab-server Arduino driver and Designer firmware commands.
 ;; Loading the script applies the Designer settings before subscribing.

@@ -57,7 +57,8 @@ $env:STEEL_LSP_HOME = (Resolve-Path .\steel-lsp).Path
 | Signature help | Сервер не объявляет `signatureHelpProvider`. Прямой запрос возвращает `-32601 Method not found`. |
 
 Через JSON-RPC проверены `initialize` и `textDocument/didOpen`
-для примеров `scripts/*.scm` и общих модулей `scripts/arduino/*.scm`.
+для `scripts/arduino-experiment.scm`, модулей `scripts/arduino/*.scm`
+и тестовых скриптов `tests/fixtures/*.scm`.
 С проектным реестром сервер вернул пустые списки диагностик. В контрольном
 файле вызовы `lab/status` и `scenario/start-connected!` распознаны.
 Единственная диагностика относится к `nonexistent-function`.

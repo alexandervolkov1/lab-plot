@@ -125,7 +125,7 @@ fn check_pid_panel(integration: &Mutex<Integration>, endpoint: Endpoint) {
     );
     eval(
         &mut engine,
-        include_str!("../../../scripts/arduino-pid-control.scm"),
+        include_str!("../../../tests/fixtures/arduino-pid-control.scm"),
     )
     .unwrap();
     // A setpoint observation confirms the PID has computed with a fresh input.
@@ -308,12 +308,12 @@ port = "serial"
         sender.connect_endpoint(endpoint).unwrap();
         wait_for(|| integration.lock().unwrap().phase() == Phase::Ready);
         let startup = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/arduino-start.scm")
+            .join("../../tests/fixtures/arduino-start.scm")
             .canonicalize()
             .unwrap();
         engine
             .compile_and_run_raw_program_with_path(
-                "(require \"arduino/model.scm\")".to_owned(),
+                "(require \"../../scripts/arduino/model.scm\")".to_owned(),
                 startup.clone(),
             )
             .unwrap();

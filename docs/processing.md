@@ -68,7 +68,7 @@ the output owner and its authority generation. The next calculation uses the new
 parameters. Changing a `requires_manual` parameter, inputs or `max_age_ms` in Auto
 fails with `stop_before_configure`.
 
-The [Arduino PID panel](../scripts/arduino-pid-control.scm) reads the current
+The [Arduino PID panel](../scripts/arduino/interface.scm) reads the current
 component type's descriptors when refreshing in Auto and enables only fields
 explicitly marked `live`. An absent or unrecognized policy leaves the field
 disabled in Auto. The panel disables manual power while the output has an owner.

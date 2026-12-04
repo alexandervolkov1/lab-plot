@@ -488,8 +488,10 @@ fn live_binding_follows_confirmed_subscription_periods_and_recovers() {
     let mut f = wire.fixture();
     let _callbacks = SteelCallbacks::new(&mut f.engine);
     register_ui_functions(&mut f.engine, wire.conn.sender());
-    f.eval(include_str!("../../../../scripts/live-indicators-demo.scm"))
-        .unwrap();
+    f.eval(include_str!(
+        "../../../../tests/fixtures/live-indicators-demo.scm"
+    ))
+    .unwrap();
     f.eval(r#"(live-indicators-bind-alarm! "x")"#).unwrap();
     wire.pump(|c| c.controls.visible);
     let sample = |conn: &Integration| {

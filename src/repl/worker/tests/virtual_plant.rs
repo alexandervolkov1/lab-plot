@@ -169,7 +169,7 @@ fn check_plant(endpoint: Endpoint) {
     };
     eval(
         &mut app,
-        include_str!("../../../../scripts/scenario-thermal-demo.scm"),
+        include_str!("../../../../tests/fixtures/scenario-thermal-demo.scm"),
     );
     eval(
         &mut app,

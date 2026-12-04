@@ -4,16 +4,31 @@ GUI для графиков измерений и интерактивного S
 
 [Справочник Steel API](docs/steel-api.md) · [Steel Language Server в Zed](docs/steel-lsp.md)
 
+## Запуск эксперимента на Arduino
+
+Проверьте COM-порт и параметры линии в `examples/arduino.toml`, затем
+запустите сервер из корня lab-server.
+
 ```powershell
-cargo run --release
-lab-plot.exe --preload-script scripts/arduino-start.scm
-lab-plot.exe --preload-script scripts/base.scm --preload-script scripts/experiment.scm
-cargo run --release -- --preload-script scripts/arduino-start.scm
+.\start-arduino.ps1
 ```
+
+EMA запускается в Running, PID в Shadow, выход остаётся в Manual.
+Сервер пишет измерения и аудит команд в `arduino.sqlite3` в корне lab-server.
+
+Запустите клиент из корня lab-plot.
+
+```powershell
+cargo run --locked --release -- --preload-script scripts/arduino-experiment.scm
+```
+
+Откройте REPL и выполните `(initialize!)`. Проверьте показания, затем
+явно включите **Auto mode** и нажмите **Start experiment**.
+
+## Загрузка скриптов
 
 `--preload-script <путь>` необязателен и может повторяться. Относительные пути
 разрешаются от рабочего каталога процесса; пути с пробелами заключайте в кавычки.
-`base.scm` и `experiment.scm` в примере — ваши файлы, перечисленные в нужном порядке.
 
 Файлы читаются и выполняются однократно по порядку в существующем рабочем потоке
 Steel, после регистрации функций приложения и до ручных команд REPL. Выполняются
@@ -52,10 +67,6 @@ GUI продолжает работать во время исполнения, 
 При запуске без `--preload-script` стартовые скрипты не выполняются.
 Список файлов задаётся для каждого запуска.
 
-`arduino-start.scm` использует параметры `furnace1/designer/*` и действие
-`furnace1/apply` через Arduino-драйвер. Эти команды выполняются при загрузке.
-Для встроенной виртуальной печи используйте [полный эксперимент](#полный-эксперимент-на-виртуальной-печи).
-
 ### Панели графиков
 
 Панель `main` принимает новые кривые. Из REPL и скриптов можно создавать
@@ -92,9 +103,7 @@ GUI продолжает работать во время исполнения, 
 `(scenario/sleep! 5000)` приостанавливает сценарий и освобождает Engine для
 REPL и Controls. В системном блоке Controls видны состояние, время и
 результат. **Cancel scenario** запрашивает отмену на кооперативной границе.
-В Scheme доступны `scenario/status` и `scenario/cancel!`. Таймерный пример
-можно загрузить командой
-`lab-plot.exe --preload-script scripts/scenario-demo.scm`.
+В Scheme доступны `scenario/status` и `scenario/cancel!`.
 [API и ограничения](docs/scenarios.md)
 
 Для условий по измерениям используйте
@@ -104,13 +113,18 @@ REPL и Controls. В системном блоке Controls видны сост�
 
 ### Полный эксперимент на виртуальной печи
 
-Запустите lab-server v0.2.0 с `examples/virtual-plant.toml` и загрузите
-скрипт. Для WebSocket укажите в `server-address` в
+Из корня lab-server запустите встроенную виртуальную печь.
+
+```powershell
+cargo run --locked --release -- --config examples/virtual-plant.toml
+```
+
+Сервер пишет `virtual-plant.sqlite3` в рабочий каталог. Для WebSocket укажите в `server-address` в
 [`scripts/arduino/config.scm`](scripts/arduino/config.scm)
 `ws://127.0.0.1:7241/application/v1` перед загрузкой.
 
 ```powershell
-lab-plot.exe --preload-script scripts/arduino-experiment.scm
+cargo run --locked --release -- --preload-script scripts/arduino-experiment.scm
 ```
 
 В REPL выполните `(initialize!)`, дождитесь показаний, затем явно включите
@@ -132,8 +146,8 @@ lab-plot.exe --preload-script scripts/arduino-experiment.scm
 
 #### Общие модули Arduino
 
-Оба скрипта используют относительные `require` Steel 0.8.3. При переносе
-скриптов возьмите с собой каталог `arduino/`. Для запуска в редакторе
+Скрипт эксперимента использует относительные `require` Steel 0.8.3. При переносе
+скрипта возьмите с собой каталог `arduino/`. Для запуска в редакторе
 откройте файл с диска или сохраните буфер по пути, от которого разрешаются импорты.
 
 | Модуль | Назначение |
@@ -143,9 +157,10 @@ lab-plot.exe --preload-script scripts/arduino-experiment.scm
 | [model.scm](scripts/arduino/model.scm) | Подготовка параметров Designer через `stage-model!` и применение через `apply-model!` |
 | [interface.scm](scripts/arduino/interface.scm) | Графики, readouts, Controls, управление PID, диагностика и сохранение конфигурации |
 
-Импорт модулей только загружает определения. `arduino-start.scm` явно
-вызывает `(stage-model! seed spread fluctuation noise drift)`, затем
-`(apply-model!)` при запуске. Подготовка останавливается на первой ошибке,
+Импорт модулей только загружает определения. Для совместимого Arduino с
+Designer библиотека предоставляет отдельные вызовы
+`(stage-model! seed spread fluctuation noise drift)` и `(apply-model!)`.
+Подготовка останавливается на первой ошибке,
 а уже подтверждённые настройки остаются подготовленными на приборе.
 Полный эксперимент работает на встроенной виртуальной печи без команд Designer.
 

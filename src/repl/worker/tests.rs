@@ -452,7 +452,7 @@ fn demo_buttons_run_with_real_timers_and_report_the_local_result() {
     });
     submit(
         &mut repl,
-        include_str!("../../../scripts/scenario-demo.scm"),
+        include_str!("../../../tests/fixtures/scenario-demo.scm"),
     );
     finish(&mut repl);
     connection.update(&mut plots);

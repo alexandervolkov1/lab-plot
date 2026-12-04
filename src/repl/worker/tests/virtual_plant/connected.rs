@@ -18,7 +18,7 @@ fn thermal_demo_start_stops_on_session_loss_during_hold() {
     let mut gui = Gui::new();
     gui.connect(original);
     gui.eval(include_str!(
-        "../../../../../scripts/scenario-thermal-demo.scm"
+        "../../../../../tests/fixtures/scenario-thermal-demo.scm"
     ));
     gui.eval(
         r#"

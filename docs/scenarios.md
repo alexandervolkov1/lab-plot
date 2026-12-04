@@ -106,9 +106,7 @@ REPL history, server commands, subscriptions and already executed effects intact
 (scenario/status)
 ```
 
-After both waits, the result field contains `"15"`. Load the
-[scenario demo](../scripts/scenario-demo.scm) for Start, Status and Cancel
-buttons in Controls. The demo uses local variables and timers.
+After both waits, the result field contains `"15"`.
 
 ## Scheduling and errors
 
@@ -197,31 +195,13 @@ availability. Use server and hardware protection for emergency responses.
 
 ### Virtual furnace demo
 
-Start lab-server v0.2.0 with `examples/virtual-plant.toml`, which uses
-`furnace1`, the thermal plant model and a bound PID named `loop`. Use a
-loopback TCP or WebSocket connection. From the REPL, wait for a fresh PID
-proposal, read the component revision and explicitly enter Auto on the
-virtual server.
-
-```scheme
-(lab/connect! "127.0.0.1:7240")
-;; After Ready, confirm lab/get on "processing/loop/output" returns a value.
-(define (demo-field record key) (cadr (assoc key record)))
-(lab/controller-state! "loop" "auto" (demo-field (lab/components) "revision"))
-```
-
-Load [scenario-thermal-demo.scm](../scripts/scenario-thermal-demo.scm) with
-the editor or `--preload-script`. Loading creates the bound curve and the
-Controls panel. **Start** subscribes to sample temperature and power and schedules the
-experiment. It sets `35 °C`, waits up to two minutes for `22 °C`, holds for
-five seconds and sets `25 °C`. The bound readouts show sample temperature and
-power. The system block shows progress and the caught wait error or measured
-result. **Cancel scenario** drops the pending wait and preserves the last
-acknowledged configuration. Auto activation remains a separate operator command.
-The demo uses `scenario/start-connected!` to bind the run to the current
-Ready session. Losing that session during the wait or hold fails the run.
-A replacement session receives no final setpoint from the failed run.
-The server retains the last acknowledged setpoint.
+Run the [Arduino experiment on the virtual furnace](../README.md#полный-эксперимент-на-виртуальной-печи)
+and explicitly enable Auto. **Start experiment** sets `35 °C`, waits for the
+sample to reach `30 °C`, holds for 30 seconds and sets `25 °C`. It uses
+`scenario/start-connected!` to bind the run to the current Ready session.
+If that session is lost, the scenario fails and the server retains the last
+acknowledged setpoint. **Cancel scenario** drops the pending wait and
+preserves the acknowledged configuration.
 
 The opt-in tests start virtual-only lab-server processes on ephemeral ports.
 The measurement-wait test drives a minimized headless application over TCP
