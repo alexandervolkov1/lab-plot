@@ -114,9 +114,13 @@ tau = 2.0
         let target = second
             .as_ref()
             .map_or_else(|| endpoint.clone(), |(_, addr)| addr.clone());
+        let script = write_arduino_script(dir.path(), script, &endpoint);
         let mut gui = Gui::new();
         gui.connect(endpoint);
-        gui.eval(script);
+        gui.app.repl.script.open(&script).unwrap();
+        gui.app.repl.run_script();
+        gui.until(WAIT, |app| !app.repl.is_busy());
+        assert_eq!(gui.app.repl.last_output, "ok");
         gui.eval("(initialize!)");
         gui.wait_for_proposal();
         gui.invoke("controls", "auto", CallbackArgs::Boolean(true));

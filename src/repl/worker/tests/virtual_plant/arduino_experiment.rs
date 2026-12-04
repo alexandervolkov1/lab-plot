@@ -30,7 +30,7 @@ impl AppHarness {
         Self::with_preloads(minimized, Vec::new())
     }
 
-    fn with_preloads(minimized: bool, preloads: Vec<std::path::PathBuf>) -> Self {
+    fn with_preloads(minimized: bool, preloads: Vec<PathBuf>) -> Self {
         let mut input = egui::RawInput::default();
         input
             .viewports
@@ -136,26 +136,7 @@ impl AppHarness {
 
     fn load(&mut self, endpoint: &str, program: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let modules = dir.path().join("arduino");
-        std::fs::create_dir(&modules).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/arduino");
-        for module in ["common.scm", "interface.scm", "model.scm"] {
-            std::fs::copy(source.join(module), modules.join(module)).unwrap();
-        }
-        let default_address = "(define server-address \"127.0.0.1:7240\")";
-        let config = std::fs::read_to_string(source.join("config.scm")).unwrap();
-        assert_eq!(config.matches(default_address).count(), 1);
-        std::fs::write(
-            modules.join("config.scm"),
-            config.replacen(
-                default_address,
-                &format!("(define server-address \"{endpoint}\")"),
-                1,
-            ),
-        )
-        .unwrap();
-        let script = dir.path().join("arduino-experiment.scm");
-        std::fs::write(&script, program).unwrap();
+        let script = write_arduino_script(dir.path(), program, endpoint);
         self.app.repl.script.open(&script).unwrap();
         self.app.repl.run_script();
         self.until(WAIT, |app| !app.repl.is_busy());

@@ -1,6 +1,6 @@
 use std::{
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -14,6 +14,30 @@ mod arduino_experiment;
 mod connected;
 
 const ARDUINO_SCRIPT: &str = include_str!("../../../../scripts/arduino-experiment.scm");
+
+fn write_arduino_script(dir: &Path, program: &str, endpoint: &str) -> PathBuf {
+    let modules = dir.join("arduino");
+    std::fs::create_dir(&modules).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/arduino");
+    for module in ["common.scm", "interface.scm", "model.scm"] {
+        std::fs::copy(source.join(module), modules.join(module)).unwrap();
+    }
+    let default_address = "(define server-address \"127.0.0.1:7240\")";
+    let config = std::fs::read_to_string(source.join("config.scm")).unwrap();
+    assert_eq!(config.matches(default_address).count(), 1);
+    std::fs::write(
+        modules.join("config.scm"),
+        config.replacen(
+            default_address,
+            &format!("(define server-address \"{endpoint}\")"),
+            1,
+        ),
+    )
+    .unwrap();
+    let script = dir.join("arduino-experiment.scm");
+    std::fs::write(&script, program).unwrap();
+    script
+}
 
 struct VirtualServer {
     child: Child,
