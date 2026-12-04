@@ -1,67 +1,28 @@
-(require-builtin steel/time)
+(require "arduino/config.scm")
+(require "arduino/common.scm")
+(require "arduino/model.scm")
+(require "arduino/interface.scm")
 
 ;; Requires the lab-server Arduino driver and Designer firmware commands.
 ;; Loading the script applies the Designer settings before subscribing.
 
-;; Server
-(define server "127.0.0.1:7240")
+(define server server-address)
+(define heater heater-key)
+(define sample sample-key)
+(define room room-key)
+(define power power-key)
 
-;; Global parameter keys
-(define heater "furnace1/heater_temperature")
-(define sample "furnace1/sample_temperature")
-(define room "furnace1/room_temperature")
-(define power "furnace1/power")
-
-;; Short aliases
 (define status lab/status)
 (define get lab/get)
 (define set lab/set!)
+(define curve! bind-curve!)
 
 (define (power! value)
   (set power value))
 
-(define (sub! key)
-  (lab/subscribe! (list key)))
-
-(define (unsub! key)
-  (lab/unsubscribe! (list key)))
-
-(define (sub-all!)
-  (lab/subscribe! (list heater sample room power)))
-
-(define (curve! name unit key)
-  (plot/add! name unit)
-  (plot/bind! name key))
-
-;; Wait up to 10 seconds for connection
-(define (wait-ready! attempts)
-  (cond
-    ((equal? (lab/status) "Ready") #t)
-    ((equal? (lab/status) "Stopped") #f)
-    ((<= attempts 0) #f)
-    (else
-     (time/sleep-ms 100)
-     (wait-ready! (- attempts 1)))))
-
-;; Connect only when needed
-(define (connect!)
-  (cond
-    ((equal? (lab/status) "Ready") #t)
-    ((equal? (lab/status) "Connecting")
-     (wait-ready! 100))
-    ((equal? (lab/status) "Stopped")
-     (and (lab/connect! server)
-          (wait-ready! 100)))
-    (else #f)))
-
-;; Configure randomized thermal model
 (define (configure-model!)
-  (set "furnace1/designer/seed" 12345)
-  (set "furnace1/designer/parameter.spread" 0.03)
-  (set "furnace1/designer/power.fluctuation" 0.03)
-  (set "furnace1/designer/sensor.noise" 0.2)
-  (set "furnace1/designer/sensor.drift" 0.1)
-  (lab/invoke-action! "furnace1/apply"))
+  (stage-model! 12345 0.03 0.03 0.2 0.1)
+  (apply-model!))
 
 ;; Initialize plots and subscriptions
 (define (start!)

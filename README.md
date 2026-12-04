@@ -105,7 +105,8 @@ REPL и Controls. В системном блоке Controls видны сост�
 ### Полный эксперимент на виртуальной печи
 
 Запустите lab-server v0.2.0 с `examples/virtual-plant.toml` и загрузите
-скрипт. Для WebSocket укажите в `server-address`
+скрипт. Для WebSocket укажите в `server-address` в
+[`scripts/arduino/config.scm`](scripts/arduino/config.scm)
 `ws://127.0.0.1:7241/application/v1` перед загрузкой.
 
 ```powershell
@@ -128,6 +129,25 @@ lab-plot.exe --preload-script scripts/arduino-experiment.scm
 Для испытания **Save configuration** используйте временную копию конфигурации
 с внешним TOML эксперимента, например `examples/virtual-plant-external.toml`.
 [Скрипт](scripts/arduino-experiment.scm) · [Steel API](docs/steel-api.md)
+
+#### Общие модули Arduino
+
+Оба скрипта используют относительные `require` Steel 0.8.3. При переносе
+скриптов возьмите с собой каталог `arduino/`. Для запуска в редакторе
+откройте файл с диска или сохраните буфер по пути, от которого разрешаются импорты.
+
+| Модуль | Назначение |
+|---|---|
+| [config.scm](scripts/arduino/config.scm) | Адрес сервера, имена прибора и компонентов, ключи сигналов и наборы подписок |
+| [common.scm](scripts/arduino/common.scm) | Подключение, подтверждённые подписки и чтение полей ответов |
+| [model.scm](scripts/arduino/model.scm) | Подготовка параметров Designer через `stage-model!` и применение через `apply-model!` |
+| [interface.scm](scripts/arduino/interface.scm) | Графики, readouts, Controls, управление PID, диагностика и сохранение конфигурации |
+
+Импорт модулей только загружает определения. `arduino-start.scm` явно
+вызывает `(stage-model! seed spread fluctuation noise drift)`, затем
+`(apply-model!)` при запуске. Подготовка останавливается на первой ошибке,
+а уже подтверждённые настройки остаются подготовленными на приборе.
+Полный эксперимент работает на встроенной виртуальной печи без команд Designer.
 
 Интеграционные тесты запускают временные виртуальные печи на свободных
 портах. Из корня lab-plot укажите путь к собранному lab-server v0.2.0

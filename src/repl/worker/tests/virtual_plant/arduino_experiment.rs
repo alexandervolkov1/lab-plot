@@ -27,6 +27,10 @@ struct AppHarness {
 
 impl AppHarness {
     fn new(minimized: bool) -> Self {
+        Self::with_preloads(minimized, Vec::new())
+    }
+
+    fn with_preloads(minimized: bool, preloads: Vec<std::path::PathBuf>) -> Self {
         let mut input = egui::RawInput::default();
         input
             .viewports
@@ -34,7 +38,7 @@ impl AppHarness {
             .unwrap()
             .minimized = Some(minimized);
         Self {
-            app: LabPlot::new(Vec::new()),
+            app: LabPlot::new(preloads),
             ctx: egui::Context::default(),
             frame: eframe::Frame::_new_kittest(),
             input,
@@ -131,11 +135,31 @@ impl AppHarness {
     }
 
     fn load(&mut self, endpoint: &str, program: &str) {
-        self.eval(&program.replacen(
-            "(define server-address \"127.0.0.1:7240\")",
-            &format!("(define server-address \"{endpoint}\")"),
-            1,
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let modules = dir.path().join("arduino");
+        std::fs::create_dir(&modules).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/arduino");
+        for module in ["common.scm", "interface.scm", "model.scm"] {
+            std::fs::copy(source.join(module), modules.join(module)).unwrap();
+        }
+        let default_address = "(define server-address \"127.0.0.1:7240\")";
+        let config = std::fs::read_to_string(source.join("config.scm")).unwrap();
+        assert_eq!(config.matches(default_address).count(), 1);
+        std::fs::write(
+            modules.join("config.scm"),
+            config.replacen(
+                default_address,
+                &format!("(define server-address \"{endpoint}\")"),
+                1,
+            ),
+        )
+        .unwrap();
+        let script = dir.path().join("arduino-experiment.scm");
+        std::fs::write(&script, program).unwrap();
+        self.app.repl.script.open(&script).unwrap();
+        self.app.repl.run_script();
+        self.until(WAIT, |app| !app.repl.is_busy());
+        assert_eq!(self.app.repl.last_output, "ok");
         assert_eq!(self.app.connection.phase(), Phase::Stopped);
         assert!(self.app.connection.controls.panels.is_empty());
         assert!(!self.app.connection.controls.visible);
@@ -242,6 +266,42 @@ impl AppHarness {
             ScenarioState::Cancelled
         ));
     }
+}
+
+#[test]
+fn arduino_modules_and_experiment_preload_without_side_effects() {
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
+    let mut run = AppHarness::with_preloads(
+        false,
+        vec![
+            scripts.join("arduino/model.scm"),
+            scripts.join("arduino-experiment.scm"),
+        ],
+    );
+    run.until(WAIT, |app| !app.repl.is_busy());
+    assert_eq!(run.app.repl.history.len(), 2);
+    for (entry, file) in run
+        .app
+        .repl
+        .history
+        .iter()
+        .zip(["model.scm", "arduino-experiment.scm"])
+    {
+        assert!(entry.ends_with(&format!("{file}\nok")), "{entry}");
+    }
+    assert_eq!(run.app.connection.phase(), Phase::Stopped);
+    assert!(run.app.connection.subscriptions.is_empty());
+    assert!(run.app.connection.controls.panels.is_empty());
+    assert!(!run.app.connection.controls.visible);
+    assert_eq!(run.app.plots.panes().len(), 1);
+    assert!(run.app.plots.series.is_empty());
+    assert!(!run.app.repl.scenario_view().0.state.active());
+    assert_eq!(
+        run.eval(
+            "(and (procedure? initialize!) (procedure? stage-model!) (procedure? apply-model!))"
+        ),
+        "#true"
+    );
 }
 
 fn plant(ws: bool, external: bool) -> (tempfile::TempDir, VirtualServer, String) {
@@ -748,12 +808,10 @@ fn arduino_experiment_read_error_and_lost_mutation_replies() {
         "(define target-temperature 1000.0)",
     );
     run.load(&wire.address, &program);
-    assert!(
-        !wire
-            .requests()
-            .iter()
-            .any(|r| r["op"] == "set" || r["command"]["action"] == "state")
-    );
+    assert!(!wire.requests().iter().any(|r| matches!(
+        r["op"].as_str(),
+        Some("set" | "invoke_action")
+    ) || r["command"]["action"] == "state"));
 
     let count = wire.requests().len();
     run.eval("(ui/set-value! \"controls\" \"power\" 40) (ui/set-value! \"controls\" \"auto\" #t)");

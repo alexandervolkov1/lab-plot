@@ -6,12 +6,17 @@ use lab_plot::{
     steel_callbacks::SteelCallbacks,
     tcp_client::{Endpoint, Reading, ScalarValue},
 };
-use lab_server::{config::ServerConfig, startup::start};
+use lab_server::{
+    config::ServerConfig,
+    driver::DeviceIo,
+    startup::{StartedServer, create_driver, start, start_with},
+};
 use std::{
     fs,
+    io::{self, BufRead, Cursor, Read},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -219,7 +224,14 @@ fn with_furnace(
     ws: bool,
     check: impl FnOnce(&Mutex<Integration>, Endpoint) + Send,
 ) {
-    let server = start(config).unwrap();
+    with_server(start(config).unwrap(), ws, check);
+}
+
+fn with_server(
+    server: StartedServer,
+    ws: bool,
+    check: impl FnOnce(&Mutex<Integration>, Endpoint) + Send,
+) {
     let endpoint = if ws {
         format!(
             "ws://{}/application/v1",
@@ -246,6 +258,137 @@ fn with_furnace(
         server.join().unwrap();
         result.unwrap();
     });
+}
+
+#[test]
+fn arduino_start_stages_and_applies_designer_settings_on_emulated_io() {
+    let config = ServerConfig::from_toml(
+        r#"
+[tcp]
+bind = "127.0.0.1:0"
+[[ports]]
+id = "serial"
+name = "MEMORY"
+baud = 57600
+data_bits = 8
+parity = "none"
+stop_bits = 1
+flow_control = "none"
+timeout_ms = 100
+[[devices]]
+id = "furnace1"
+driver = "arduino"
+port = "serial"
+"#,
+    )
+    .unwrap();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let server = start_with(
+        &config,
+        |device| {
+            let mut setup = create_driver(device)?;
+            setup.post_open_delay = Duration::ZERO;
+            Ok(setup)
+        },
+        |_, _| Ok(DesignerSerial(Cursor::default(), commands.clone())),
+    )
+    .unwrap();
+    with_server(server, false, |integration, endpoint| {
+        let sender = integration.lock().unwrap().sender();
+        let mut engine = Engine::new();
+        let _callbacks = SteelCallbacks::new(&mut engine);
+        register_lab_functions(&mut engine, sender.clone());
+        register_plot_functions(&mut engine, sender.clone());
+        register_ui_functions(&mut engine, sender.clone());
+        // The script's shared Controls callbacks are compiled but never invoked here.
+        use steel::steel_vm::register_fn::RegisterFn;
+        engine.register_fn("scenario/cancel!", || -> bool {
+            panic!("startup must not cancel a scenario")
+        });
+        sender.connect_endpoint(endpoint).unwrap();
+        wait_for(|| integration.lock().unwrap().phase() == Phase::Ready);
+        let startup = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/arduino-start.scm")
+            .canonicalize()
+            .unwrap();
+        engine
+            .compile_and_run_raw_program_with_path(
+                "(require \"arduino/model.scm\")".to_owned(),
+                startup.clone(),
+            )
+            .unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        eval(&mut engine, "(stage-model! 19 0.02 0.04 0.3 0.01)").unwrap();
+        assert_eq!(
+            *commands.lock().unwrap(),
+            [
+                "set seed 19",
+                "set parameter.spread 2e-2",
+                "set power.fluctuation 4e-2",
+                "set sensor.noise 3e-1",
+                "set sensor.drift 1e-2",
+            ]
+        );
+        eval(&mut engine, "(apply-model!)").unwrap();
+        {
+            let mut commands = commands.lock().unwrap();
+            assert_eq!(commands.len(), 6);
+            assert_eq!(commands.last().unwrap(), "apply");
+            commands.clear();
+        }
+        engine
+            .compile_and_run_raw_program_with_path(fs::read_to_string(&startup).unwrap(), startup)
+            .unwrap();
+        assert_eq!(
+            *commands.lock().unwrap(),
+            [
+                "set seed 12345",
+                "set parameter.spread 3e-2",
+                "set power.fluctuation 3e-2",
+                "set sensor.noise 2e-1",
+                "set sensor.drift 1e-1",
+                "apply",
+            ]
+        );
+        assert_eq!(integration.lock().unwrap().subscriptions.len(), 4);
+    });
+}
+
+struct DesignerSerial(Cursor<Vec<u8>>, Arc<Mutex<Vec<String>>>);
+
+impl Read for DesignerSerial {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl BufRead for DesignerSerial {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.0.consume(n);
+    }
+}
+
+impl DeviceIo for DesignerSerial {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let command = std::str::from_utf8(bytes).unwrap();
+        let parts: Vec<_> = command.split_whitespace().collect();
+        let id = parts[1];
+        let payload = match parts.as_slice() {
+            ["o", _, "get", "power"] => "ok 0",
+            ["o", _, "get", "t.heater" | "t.sample" | "t.room"] => "ok 20.0",
+            ["d", _, "set", ..] | ["d", _, "apply"] => {
+                self.1.lock().unwrap().push(parts[2..].join(" "));
+                "ok"
+            }
+            _ => panic!("unexpected command: {command}"),
+        };
+        self.0 = Cursor::new(format!("@{id} {payload}\n").into_bytes());
+        Ok(())
+    }
 }
 
 struct ExperimentFiles(PathBuf);
